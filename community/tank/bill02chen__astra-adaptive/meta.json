@@ -1,0 +1,11 @@
+{
+  "author": "Bill02Chen",
+  "github": "bill02chen",
+  "name": "Astra 对手自适应",
+  "description": "以 Astra 参考策略为底，加入跨回合对手后验预测与后验加权矩阵博弈；对官方 14 个 bot 约 89%，对社区三强仍落后。",
+  "written_by": "human+ai",
+  "model": "DeepSeek Flash",
+  "tool": "DeepSeek Harness",
+  "based_on": "tank/bots/half2/gpt-6-astra.cpp（主策略）；预测器来源 tank/bots/half2/gpt-6.1-sol.cpp、tank/bots/half2/qwen-3.8-max.cpp（均 MIT）",
+  "license": "MIT"
+}
