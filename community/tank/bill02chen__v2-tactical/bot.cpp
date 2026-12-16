@@ -2,7 +2,7 @@
 //
 // 本文件由开发期的多个内部模块拼成一个翻译单元，分节注释标出边界：
 //   * 内核封装：官方 tank.hpp 的薄转发层（不复制规则）；
-//   * 在线对手模型：6 份官方 bot 源码的内嵌副本 + 贝叶斯后验预测；
+//   * 在线对手模型：8 份官方 bot 源码的内嵌副本 + 贝叶斯后验预测；
 //   * 战术搜索引擎：动态寻路缓存、防守阵位、机会成本星分配、同时行动候选/矩阵、
 //     2 层嵌套子博弈、终局证书、CPU 预算守卫与预测利用；
 //   * 独立运行层：init / decide 入口，默认参数即提交参数。
@@ -10,13 +10,15 @@
 // 来源声明（MIT License）：
 //   - tank.hpp：官方 meow-ai-arena 仓库的引擎头文件（上游路径 tank/workspace/tank.hpp）。
 //     编译时需要该头文件，本仓库不包含它；下方 v2:: 命名空间只做转发。
-//   - 内嵌 6 份官方 bot 源码，作为公开 State 下的对手策略预测原型（均 MIT License）：
+//   - 内嵌 8 份官方 bot 源码，作为公开 State 下的对手策略预测原型（均 MIT License）：
 //       GPT-6 Astra             tank/bots/half2/gpt-6-astra.cpp
 //       GPT-6.1 Sol-Ultrafast   tank/bots/half2/gpt-6.1-sol-ultrafast.cpp
 //       Gemini 4 Argon          tank/bots/half2/gemini-4-argon.cpp
 //       GPT-6.1 Sol             tank/bots/half2/gpt-6.1-sol.cpp
 //       Claude Opus 5.5         tank/bots/half2/opus-5.5.cpp
 //       Official Baseline       tank/workspace/baseline.cpp
+//       Doubao-Seed-Evolving    tank/bots/half2/doubao-seed-evolving.cpp
+//       DeepSeek V4.1 Flash     tank/bots/half2/deepseek-v4.1-flash.cpp
 //     以上文件来自官方仓库，本仓库不包含；它们只以对手座位调用 init/decide，用来预测对手动作。
 //   - 其余代码（战术搜索、同时行动矩阵求解、在线对手后验、聚焦深搜与预测利用）为本投稿原创，按 MIT 发布。
 //
@@ -70,7 +72,7 @@ inline void step(State& s, const Orders& a, const Orders& b, EventLog* log = nul
 // 在线多原型对手建模与贝叶斯后验预测层（仅使用公开 State，无隐藏信息）。
 //
 // 来源声明（MIT License）：
-//   下方独立命名空间内嵌 6 份官方公开 bot 源码的副本（来自官方 meow-ai-arena 仓库，
+//   下方独立命名空间内嵌 8 份官方公开 bot 源码的副本（来自官方 meow-ai-arena 仓库，
 //   上游路径 tank/bots/half2/ 与 tank/workspace/baseline.cpp；本仓库不包含这些文件），
 //   仅用于根据公开局面 State 预测对手动作：
 //     0. GPT-6 Astra            (上游 tank/bots/half2/gpt-6-astra.cpp)
@@ -79,18 +81,19 @@ inline void step(State& s, const Orders& a, const Orders& b, EventLog* log = nul
 //     3. GPT-6.1 Sol            (上游 tank/bots/half2/gpt-6.1-sol.cpp)
 //     4. Claude Opus 5.5        (上游 tank/bots/half2/opus-5.5.cpp)
 //     5. Official Baseline      (上游 tank/workspace/baseline.cpp)
+//     6. Doubao-Seed-Evolving   (上游 tank/bots/half2/doubao-seed-evolving.cpp)
+//     7. DeepSeek V4.1 Flash    (上游 tank/bots/half2/deepseek-v4.1-flash.cpp)
 //
 // 工作原理：
-//   - 首回合（首回合预算 2000 CPU ms）：按成本从低到高运行 5 个较快的原型（跳过最慢的 Gemini，
+//   - 首回合（首回合预算 2000 CPU ms）：按成本从低到高运行 7 个较快的原型（跳过最慢的 Gemini 并
 //     同步其位置历史），在对手座位 (1-me) 调用 init/decide 记录预测，不在首回合激进利用。
 //   - 后续每回合：
 //     1) 精确转移校验（~0.01 ms）：用 tank::step_as(prev_state, me, prev_mine, last_pred[k]) == s
 //        判断上一回合各模型预测是否精确命中真实状态转移，以 Unknown=0 为固定锚点仅更新已校验模型的
 //        对数似然比（+log(0.90/0.18) / log(0.05/0.18)，夹在 [-8, +10]）及 8 回合滚动命中窗口。
-//     2) VOC/预算调度：并列消歧期（Turn 1 最多 4 个、Turn 2–5 最多 3 个）按成本从低到高校验多个
+//     2) VOC/预算调度：并列消歧期（Turn 1 最多 6 个、Turn 2–5 最多 3 个）按成本从低到高校验多个
 //        廉价模型快速破平；锁定期每回合仅运行 1 个主导模型。面对未知对手（如 sparring 或社区 bot）
-//        时 1–2 回合后 Unknown 占优，此后 0
-//        预测开销，100% 退回纯通用稳健搜索（未知对手零劣化）。
+//        时 1–2 回合后 Unknown 占优，此后 0 预测开销，100% 退回纯通用稳健搜索（未知对手零劣化）。
 //     3) 利用门控：仅当主导模型（或本回合给出相同预测的高后验模型簇）有效后验 >= 0.45、命中校验 >= 2 次
 //        且滚动命中率 >= 60% 时输出 PredInput 供下方战术搜索引擎做聚焦深搜与
 //        Delta_exploit 门控贝叶斯混合。
@@ -120,6 +123,7 @@ inline void step(State& s, const Orders& a, const Orders& b, EventLog* log = nul
 #pragma GCC diagnostic ignored "-Wunused-variable"
 #pragma GCC diagnostic ignored "-Wunused-but-set-variable"
 #pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wunused-function"
 #pragma GCC diagnostic ignored "-Wsign-compare"
 #pragma GCC diagnostic ignored "-Wshadow"
 #endif
@@ -731,12 +735,14 @@ Orders decide(const State&s,int me){Orders o=bot::choose(s,me);for(int i=0;i<6;i
 
 namespace m_gemini {
 inline double g_start_used = 0.0;
-inline double g_cap_ms = 14.0;
+inline double g_cap_ms = 24.0;
 inline double budget_left() {
     const double real_left = tank::budget_left();
     const double elapsed = tank::budget_used() - g_start_used;
-    const double virt_left = (g_cap_ms + 6.0) - elapsed;
-    return real_left < virt_left ? real_left : virt_left;
+    // 未达上限且剩余预算充裕时返回 30.0，避免 gemini 在 18ms 附近因 budget_left()<=10 提前关掉 3-ply 而失配；
+    // 一旦到达 g_cap_ms 或实剩不足 14ms 则返回 0.0 立即收尾，确保 50ms 绝对安全。
+    if (elapsed >= g_cap_ms || real_left < 14.0) return 0.0;
+    return 30.0;
 }
 #include "tank.hpp"
 #include <algorithm>
@@ -2976,6 +2982,745 @@ Orders decide(const State& s, int me) {
 #endif
 }  // namespace m_baseline
 
+namespace m_doubao {
+// bot.cpp —— 坦克大战 bot（下半场：baseline 式可靠推进 + 躲闪 + 抢星 + 专守装甲）
+//
+// 上半场教训：联合 maximin 过度保守，三辆车在中线反复横跳、从不点基地（很多图中轴有钢墙，
+// 必须绕侧翼），被对手慢慢磨掉基地。本版用"已被证明能走到基地"的 BFS 推进核：
+//   距离场 = 从敌方基地做 BFS，空地、砖都可走（砖能打掉），钢/水/基地不可走。
+//   沿距离场下降方向走；下一格是砖就先开炮；炮线能到基地就点基地。
+// 在这个核上叠加：
+//   - FAST：开局直冲中线抢第一批星（速度 2，约 T3 到、T11 吃到），之后变侧翼攻击手；
+//   - FIRE：主攻，沿场推进、清砖、点基地；
+//   - ARMOR：默认一起进攻；当敌车逼近我方基地时回防，朝最危险敌车 EMPTY-BFS 拦截并击杀；
+//   - 所有车：本回合会被在飞子弹命中时，优先选"仍朝目标前进"的安全躲闪；躲不掉才开炮抵消或硬扛最小损失；
+//   - 开炮优先级：能直接点基地（炮线无钢）> 打威胁我方基地/高等级的敌车 > 清挡路砖；不朝队友炮线开炮。
+#include "tank.hpp"
+
+#include <algorithm>
+
+using namespace tank;
+
+namespace {
+
+constexpr int INF = 1000000;
+int G_ME;
+
+int g_atk[2][CELLS];              // 从基地出发、穿空地+砖的 BFS
+int g_starBfs[MAX_SUPPLY][CELLS]; // 从补给点出发、只走空地的 BFS
+uint64_t g_wall_hash = ~0ULL;
+
+// 从 src 做 BFS：passBrick=true 时空地与砖都可走（砖代价1），否则只走空地。
+void bfs_from(const State& s, int src, int* dist, bool passBrick) {
+    for (int c = 0; c < CELLS; ++c) dist[c] = INF;
+    int q[CELLS], hh = 0, tt = 0;
+    dist[src] = 0; q[tt++] = src;
+    while (hh < tt) {
+        const int c = q[hh++];
+        for (int d = 0; d < 4; ++d) {
+            const int n = c + DIR_DELTA[d];
+            const uint8_t g = s.grid[n];
+            const bool ok = (g == EMPTY) || (passBrick && g == BRICK);
+            if (ok && dist[n] == INF) { dist[n] = dist[c] + 1; q[tt++] = n; }
+        }
+    }
+}
+
+void ensure_dist(const State& s) {
+    if (s.wall_hash == g_wall_hash) return;
+    g_wall_hash = s.wall_hash;
+    bfs_from(s, s.base_pos[0], g_atk[0], true);
+    bfs_from(s, s.base_pos[1], g_atk[1], true);
+    for (int k = 0; k < s.n_supply; ++k) bfs_from(s, s.supply[k], g_starBfs[k], false);
+}
+
+inline int adist(int base, int c) { int d = g_atk[base][c]; return d >= INF ? 999 : d; }
+
+// ---------------- 射线 ----------------
+struct Ray { int kind, tank, seat, cell, dist; };
+Ray raycast(const State& s, int pos, int d) {
+    int c = pos;
+    for (int k = 1; k <= 16; ++k) {
+        c += DIR_DELTA[d];
+        const int tv = tank_at(s, c);
+        if (tv >= 0) return {1, tv, -1, c, k};
+        const uint8_t g = s.grid[c];
+        if (g == BASE0 || g == BASE1) return {2, -1, g - BASE0, c, k};
+        if (g == BRICK) return {3, -1, -1, c, k};
+        if (g == STEEL) return {4, -1, -1, c, k};
+        if (g == OUTSIDE) return {6, -1, -1, c, k};
+    }
+    return {0, -1, -1, NO_CELL, 0};
+}
+
+// 不考虑坦克，炮线能否打到某基地（中间只有空/水/砖，无钢、无界外、无另一基地）
+bool base_lane(const State& s, int pos, int d, int baseSeat) {
+    for (int c = pos + DIR_DELTA[d];; c += DIR_DELTA[d]) {
+        const uint8_t g = s.grid[c];
+        if (g == BASE0 + baseSeat) return true;
+        if (g == STEEL || g == OUTSIDE || g == BASE0 + (1 - baseSeat)) return false;
+    }
+}
+
+// 仅这辆车行动（其余全部 STAY，敌方不开新炮）后是否挨打——用于判断"在飞子弹"的威胁。
+bool would_hit(const State& s, int i, Cmd c) {
+    State t = s;
+    Orders o[2];
+    o[seat_of(i)].cmd[type_of(i)] = c;
+    step(t, o[0], o[1]);
+    return !t.tank[i].alive || t.tank[i].hp < s.tank[i].hp;
+}
+
+bool safe_cmd(const State& s, int i, Cmd c) { return !would_hit(s, i, c); }
+
+// 敌车这一回合若原地朝 target 开火能否命中 target 格（不考虑它会不会真的开，只看几何）。
+bool enemy_aims_cell(const State& s, int j, int target) {
+    if (!s.tank[j].alive || !can_fire(s, j)) return false;
+    const int from = s.tank[j].pos;
+    if (from == target) return false;
+    const int fx = cell_x(from), fy = cell_y(from), tx = cell_x(target), ty = cell_y(target);
+    if (fx != tx && fy != ty) return false;
+    const int d = fx == tx ? (ty < fy ? UP : DOWN) : (tx < fx ? LEFT : RIGHT);
+    for (int c = from + DIR_DELTA[d]; c != target; c += DIR_DELTA[d]) {
+        const uint8_t g = s.grid[c];
+        if (g == STEEL || g == OUTSIDE || g == BASE0 || g == BASE1) return false;
+        if (tank_at(s, c) >= 0) return false;
+    }
+    return true;
+}
+
+// ---------------- 角色 ----------------
+// 0=攻击（沿 g_atk[foe]），1=抢星，2=专守基地
+int role_of(const State& s, int i) {
+    const int ty = type_of(i), me = seat_of(i), foe = 1 - me;
+    if (ty == ARMOR) {
+        int threat = INF;
+        for (int j = 3 * foe; j < 3 * foe + 3; ++j)
+            if (s.tank[j].alive) threat = std::min(threat, adist(me, s.tank[j].pos));
+        return threat <= 16 ? 2 : 0;
+    }
+    if (ty == FIRE) return 0;
+    // FAST
+    if (s.tank[i].level >= 2) return 0;
+    bool starSoon = false;
+    if (s.star_mask) {
+        for (int k = 0; k < s.n_supply; ++k) if ((s.star_mask >> k) & 1) starSoon = true;
+    } else {
+        for (int kk = s.turn + 1; kk <= s.turn + 7; ++kk)
+            if (kk >= s.P.supply_first && (kk - s.P.supply_first) % s.P.supply_period == 0) { starSoon = true; break; }
+    }
+    return starSoon ? 1 : 0;
+}
+
+// 选目标距离场（防守时动态算到最危险敌车的 EMPTY BFS）
+const int* role_field(const State& s, int i, int role, int tmp[CELLS]) {
+    const int me = seat_of(i), foe = 1 - me;
+    if (role == 0) return g_atk[foe];
+    if (role == 1) {
+        int sk = -1;
+        for (int k = 0; k < s.n_supply; ++k)
+            if (((s.star_mask >> k) & 1) && (sk < 0 || g_starBfs[k][s.tank[i].pos] < g_starBfs[sk][s.tank[i].pos])) sk = k;
+        if (sk < 0)
+            for (int k = 0; k < s.n_supply; ++k)
+                if (sk < 0 || g_starBfs[k][s.tank[i].pos] < g_starBfs[sk][s.tank[i].pos]) sk = k;
+        return sk >= 0 ? g_starBfs[sk] : g_atk[foe];
+    }
+    // 专守：驻到基地侧翼的守卫格；有敌车在我方基地炮线上时，优先走到能打它的位置。
+    const int myBase = s.base_pos[me];
+    int target = -1;
+    int laneThreat = INF;
+    for (int j = 3 * foe; j < 3 * foe + 3; ++j) {
+        if (!s.tank[j].alive) continue;
+        const int d = adist(me, s.tank[j].pos);
+        // 已能点我方基地（与基地同行/列且无钢），或已压入我方半场很深
+        bool canHitBase = false;
+        const int ex = cell_x(s.tank[j].pos), ey = cell_y(s.tank[j].pos);
+        const int bx = cell_x(myBase), by = cell_y(myBase);
+        if (ex == bx || ey == by) {
+            canHitBase = true;
+            const int dd = (ex == bx) ? (ey < by ? UP : DOWN) : (ex < bx ? LEFT : RIGHT);
+            for (int c = s.tank[j].pos + DIR_DELTA[dd]; c != myBase; c += DIR_DELTA[dd]) {
+                const uint8_t g = s.grid[c];
+                if (g == STEEL || g == OUTSIDE) { canHitBase = false; break; }
+            }
+        }
+        const bool deep = me == 0 ? ey >= 10 : ey <= 4;
+        if ((canHitBase || deep) && d < laneThreat) { laneThreat = d; target = j; }
+    }
+    if (target >= 0) {
+        // 只走到敌车附近、不越过中线；用 EMPTY BFS 靠近
+        const int ey = cell_y(s.tank[target].pos);
+        const bool myHalf = me == 0 ? ey >= 6 : ey <= 8;
+        if (myHalf) { bfs_from(s, s.tank[target].pos, tmp, false); return tmp; }
+    }
+    // 守卫格：与基地同行的侧翼空格（左/右 k 格），选最近且当前可站的
+    const int bx = cell_x(myBase), by = cell_y(myBase);
+    int guard = -1, gd = INF;
+    for (int k = 2; k <= 6; ++k)
+        for (int sx : {-1, 1}) {
+            const int xx = bx + sx * k;
+            if (xx < 0 || xx > 14) continue;
+            const int c = cell_of(xx, by);
+            if (s.grid[c] != EMPTY && s.grid[c] != BRICK) continue;
+            bfs_from(s, c, tmp, false);
+            const int dd = tmp[s.tank[i].pos];
+            if (dd < gd) { gd = dd; guard = c; }
+        }
+    if (guard < 0) return g_atk[me];
+    bfs_from(s, guard, tmp, false);
+    return tmp;
+}
+
+// 朝场下降方向移动：返回命令；要求安全。快速型走两步。允许第一步/第二步踩砖（第二步砖可能本回合被打掉则走 canonical 等步）。
+// 这里只走当前确为空地的格；砖由开炮处理。
+bool move_along(const State& s, int i, const int* field, Cmd& out, bool requireSafe, bool allowSide) {
+    const int pos = s.tank[i].pos;
+    const bool fast = type_of(i) == FAST;
+    struct O { int d1, d2, cell; int gain; };
+    O list[40]; int n = 0;
+    auto occ = [&](int c) { return s.grid[c] != EMPTY || tank_at(s, c) >= 0; };
+    for (int d1 = 0; d1 < 4; ++d1) {
+        const int p1 = pos + DIR_DELTA[d1];
+        if (occ(p1)) continue;
+        int gain1 = field[pos] - field[p1];
+        list[n++] = {d1, -1, p1, gain1};
+        if (fast) {
+            for (int d2 = 0; d2 < 4; ++d2) {
+                const int p2 = p1 + DIR_DELTA[d2];
+                if (occ(p2)) continue;
+                list[n++] = {d1, d2, p2, field[pos] - field[p2]};
+            }
+        }
+    }
+    // 先严格按 gain 排序；gain<=0 时若 allowSide，保留横向（gain==0）用于躲闪/绕路
+    std::sort(list, list + n, [](const O& a, const O& b) { return a.gain > b.gain; });
+    for (int k = 0; k < n; ++k) {
+        if (!allowSide && list[k].gain <= 0) break;
+        if (allowSide && list[k].gain < 0) break;
+        Cmd c = list[k].d2 < 0 ? cmd_move(list[k].d1) : cmd_move2(list[k].d1, list[k].d2);
+        if (!requireSafe || safe_cmd(s, i, c)) { out = c; return true; }
+    }
+    return false;
+}
+
+// 最佳开炮方向。优先级：敌基地 > 危险敌车 > 普通敌车 > 挡路砖。返回 -1 无。
+int aim(const State& s, int i, int role, const int* field) {
+    const int me = seat_of(i), foe = 1 - me;
+    int best = -1; double bv = -1e18;
+    for (int d = 0; d < 4; ++d) {
+        double v = -1e18;
+        // 基地炮线（无钢）：先看这条线上会不会先碰到坦克
+        if (base_lane(s, s.tank[i].pos, d, foe)) {
+            const Ray r = raycast(s, s.tank[i].pos, d);
+            if (r.kind == 2 && r.seat == foe) v = 5000 - r.dist;
+            else if (r.kind == 1 && seat_of(r.tank) == foe) v = 3500 - r.dist;            // 敌车堵在炮线上，清掉它
+            else if (r.kind == 3) v = 3200 - r.dist;                                       // 围墙/挡路砖
+        } else {
+            const Ray r = raycast(s, s.tank[i].pos, d);
+            if (r.kind == 1) {
+                const int tv = r.tank;
+                if (seat_of(tv) == foe) {
+                    double pri = 2500 - r.dist * 6 + s.tank[tv].level * 80;
+                    pri += (120 - std::min(120, adist(me, s.tank[tv].pos))) * 8;          // 越接近我方基地越该打
+                    if (role == 2) pri += 2000;                                            // 防守车专注打敌车
+                    v = pri;
+                }
+            } else if (r.kind == 3 && field && field[r.cell] < field[s.tank[i].pos]) {
+                v = 900 - r.dist;                                                          // 清去路上的砖
+            }
+        }
+        if (v > bv) { bv = v; best = d; }
+    }
+    return bv > 0 ? best : -1;
+}
+
+Cmd decide_tank(const State& s, int i) {
+    if (!s.tank[i].alive) return STAY;
+    const int me = seat_of(i);
+    int tmp[CELLS];
+    const int role = role_of(s, i);
+    const int* field = role_field(s, i, role, tmp);
+    const bool threatened = would_hit(s, i, STAY);
+
+    // 1) 受威胁：优先沿目标方向安全躲闪
+    if (threatened) {
+        Cmd dodge = STAY;
+        if (move_along(s, i, field, dodge, true, true)) return dodge;
+        // 尝试开炮抵消/反杀（结算后不掉血）
+        if (can_fire(s, i))
+            for (int d = 0; d < 4; ++d) { Cmd fc = cmd_fire(d); if (safe_cmd(s, i, fc)) return fc; }
+        // 都不行：选结算后血量最高的命令
+        Cmd leg[N_CMDS]; int L = legal_commands(s, i, leg), best = STAY, bsc = -100000;
+        for (int k = 0; k < L; ++k) {
+            State t = s; Orders o[2]; o[me].cmd[type_of(i)] = leg[k]; step(t, o[0], o[1]);
+            int sc = t.tank[i].alive ? 1000 + t.tank[i].hp : t.tank[i].hp;
+            if (sc > bsc) { bsc = sc; best = leg[k]; }
+        }
+        return best;
+    }
+
+    // 2) 能开高价值炮就开（点基地 / 敌车）
+    if (can_fire(s, i)) {
+        const int fd = aim(s, i, role, field);
+        if (fd >= 0) { Cmd fc = cmd_fire(fd); if (safe_cmd(s, i, fc)) return fc; }
+    }
+
+    // 3) 沿目标推进
+    Cmd mv = STAY;
+    if (move_along(s, i, field, mv, true, false)) return mv;
+    // 推进方向被砖挡：开炮清砖
+    if (can_fire(s, i)) {
+        for (int d = 0; d < 4; ++d) {
+            const int n = s.tank[i].pos + DIR_DELTA[d];
+            if (s.grid[n] == BRICK && field[n] < field[s.tank[i].pos]) { Cmd fc = cmd_fire(d); if (safe_cmd(s, i, fc)) return fc; }
+        }
+    }
+    // 被车/地形卡住：横向换一格（安全）
+    if (move_along(s, i, field, mv, true, true)) return mv;
+    return STAY;
+}
+
+}  // namespace
+
+void init(const State&, int me) { G_ME = me; g_wall_hash = ~0ULL; }
+
+Orders decide(const State& s, int me) {
+    G_ME = me;
+    ensure_dist(s);
+    Orders o;
+    for (int ty = 0; ty < 3; ++ty) o.cmd[ty] = decide_tank(s, tank_id(me, ty));
+    return o;
+}
+}  // namespace m_doubao
+
+namespace m_deepseek {
+// bot.cpp —— 坦克大战 bot
+//
+// 结构：
+//   1) 评估函数：基地血量差为主，加上坦克血量/等级、击毁、吃星、以及两个势场——
+//      "我方最快那辆车还要几个动作才能打到对方基地"（进攻）和"敌方最靠近我基地的那辆车
+//      还要几个动作"（防守），再加追击项（逼近威胁我基地的敌车）和暴露度。
+//   2) 搜索：用真实引擎 step 前推。先做几轮 best-response 迭代得到基准计划，
+//      再枚举我方每辆车的前 K 条命令组成候选，对每个候选算对手的最佳应对，
+//      取"最坏情况最好"的那个（一层 minimax）。
+#include "tank.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+using namespace tank;
+
+static const int INF = 1 << 20;
+
+// ==================== 权重 ====================
+static double W_BASE = 250.0;   // 每点基地血量差
+static double W_DMG = 120;    // 预期未来伤害（基地血量单位）
+static double W_HP = 120.0;     // 每点坦克血量
+static double W_LVL = 100.0;    // 每级
+static double W_DEAD = 200.0;   // 一辆车不在场的固定惩罚
+static double W_RESPAWN = 35.0; // 每多等一回合
+static double W_KILL = 120.0;   // 每次击毁
+static double W_STAR = 180.0;   // 每颗吃到的星
+static double W_POT = 14.0;     // 每"半回合"的势能（进攻主车 / 防守）
+static double W_POT2 = 5.0;     // 其余车的进攻势能
+static double W_CHASE = 60;   // 追击威胁我基地的敌车
+static double W_EXP = 10;     // 每辆敌人有清晰炮线指着我
+static double W_STARP = 6.0;    // 靠近星星
+
+// ==================== 全局 ====================
+static int g_me = 0;
+static int g_opp = 1;
+
+// g_potTo[b][c]：一辆坦克在格子 c，要开始对基地 b 造成伤害还需要多少"半回合"
+static int g_potTo[2][CELLS];
+static uint64_t g_potHash = 0;
+static bool g_potValid = false;
+
+// 到最近一颗星星的走位代价
+static int g_starDist[CELLS];
+static uint64_t g_starHash = 0;
+static uint8_t g_starMask = 0;
+static bool g_starValid = false;
+
+static bool passable(uint8_t g) { return g == EMPTY || g == BRICK; }
+
+// 从 cell 沿直线看 base：返回中间砖墙数；有钢墙/别的挡路（非基地）则不可用。
+static int lineBricksTo(const State& s, int cell, int base) {
+    const int x0 = cell_x(cell), y0 = cell_y(cell);
+    const int x1 = cell_x(base), y1 = cell_y(base);
+    if (x0 != x1 && y0 != y1) return INF;
+    if (x0 == x1 && y0 == y1) return INF;
+    int step;
+    if (y0 == y1) step = (x1 > x0) ? 1 : -1;
+    else step = (y1 > y0) ? STRIDE : -STRIDE;
+    int bricks = 0;
+    for (int c = cell + step; c != base; c += step) {
+        const uint8_t g = s.grid[c];
+        if (g == BRICK) ++bricks;
+        else if (g == STEEL) return INF;
+        else if (g != EMPTY && g != WATER) return INF;
+    }
+    return bricks;
+}
+
+static void computePot(const State& s, int base, int* out) {
+    for (int c = 0; c < CELLS; ++c) out[c] = INF;
+    static int head[1024];
+    static int nxt[CELLS];
+    for (int i = 0; i < 1024; ++i) head[i] = -1;
+    int maxc = 0;
+    auto push = [&](int c, int cost) {
+        if (cost < 0 || cost >= 1024) return;
+        nxt[c] = head[cost];
+        head[cost] = c;
+        if (cost > maxc) maxc = cost;
+    };
+    const int xb = cell_x(base), yb = cell_y(base);
+    for (int c = 0; c < CELLS; ++c) {
+        const int x = cell_x(c), y = cell_y(c);
+        if (x < 0 || y < 0 || x >= s.P.size || y >= s.P.size) continue;
+        if (x != xb && y != yb) continue;
+        if (c == base) continue;
+        const uint8_t g = s.grid[c];
+        if (!passable(g)) continue;
+        const int lb = lineBricksTo(s, c, base);
+        if (lb >= INF) continue;
+        const int L = std::abs(x - xb) + std::abs(y - yb);
+        // 单位是"半回合"：子弹每回合飞 2 格，第一发要 L/2 回合；每多一堵砖墙多打一发。
+        int cost = (lb + 1) * L;
+        if (g == BRICK) cost += 4;
+        if (cost < out[c]) { out[c] = cost; push(c, cost); }
+    }
+    for (int d = 0; d <= maxc; ++d) {
+        for (int c = head[d]; c != -1; c = nxt[c]) {
+            if (out[c] != d) continue;
+            const int ec = (s.grid[c] == BRICK) ? 4 : 2;
+            for (int k = 0; k < 4; ++k) {
+                const int n = c + DIR_DELTA[k];
+                if (!passable(s.grid[n])) continue;
+                if (out[c] + ec < out[n]) { out[n] = out[c] + ec; push(n, out[n]); }
+            }
+        }
+    }
+}
+
+static void ensurePot(const State& s) {
+    if (g_potValid && g_potHash == s.wall_hash) return;
+    computePot(s, s.base_pos[0], g_potTo[0]);
+    computePot(s, s.base_pos[1], g_potTo[1]);
+    g_potHash = s.wall_hash;
+    g_potValid = true;
+}
+
+static void ensureStar(const State& s) {
+    if (g_starValid && g_starHash == s.wall_hash && g_starMask == s.star_mask) return;
+    g_starMask = s.star_mask;
+    for (int c = 0; c < CELLS; ++c) g_starDist[c] = INF;
+    if (s.star_mask) {
+        static int head[1024];
+        static int nxt[CELLS];
+        for (int i = 0; i < 1024; ++i) head[i] = -1;
+        int maxc = 0;
+        auto push = [&](int c, int cost) {
+            if (cost < 0 || cost >= 1024) return;
+            nxt[c] = head[cost];
+            head[cost] = c;
+            if (cost > maxc) maxc = cost;
+        };
+        for (int k = 0; k < s.n_supply; ++k) {
+            if (!((s.star_mask >> k) & 1)) continue;
+            const int c = s.supply[k];
+            if (g_starDist[c] > 0) { g_starDist[c] = 0; push(c, 0); }
+        }
+        for (int d = 0; d <= maxc; ++d) {
+            for (int c = head[d]; c != -1; c = nxt[c]) {
+                if (g_starDist[c] != d) continue;
+                const int ec = (s.grid[c] == BRICK) ? 4 : 2;
+                for (int k = 0; k < 4; ++k) {
+                    const int n = c + DIR_DELTA[k];
+                    if (!passable(s.grid[n])) continue;
+                    if (g_starDist[c] + ec < g_starDist[n]) { g_starDist[n] = g_starDist[c] + ec; push(n, g_starDist[n]); }
+                }
+            }
+        }
+    }
+    g_starHash = s.wall_hash;
+    g_starValid = true;
+}
+
+static bool clearShot(const State& s, int from, int to) {
+    if (from == to) return false;
+    const int x0 = cell_x(from), y0 = cell_y(from);
+    const int x1 = cell_x(to), y1 = cell_y(to);
+    if (x0 != x1 && y0 != y1) return false;
+    int step;
+    if (y0 == y1) step = (x1 > x0) ? 1 : -1;
+    else step = (y1 > y0) ? STRIDE : -STRIDE;
+    for (int c = from + step; c != to; c += step) {
+        const uint8_t g = s.grid[c];
+        if (g == BRICK || g == STEEL || g == BASE0 || g == BASE1 || g == OUTSIDE) return false;
+    }
+    return true;
+}
+
+// ==================== 评估 ====================
+static double evalState(const State& s, int seat) {
+    if (s.done) return s.winner == seat ? 1e9 : (s.winner < 0 ? 0.0 : -1e9);
+    const int opp = 1 - seat;
+    ensurePot(s);
+    double v = 0.0;
+    v += W_BASE * double(s.base_hp[seat] - s.base_hp[opp]);
+    for (int i = 0; i < 6; ++i) {
+        double m;
+        if (s.tank[i].alive) m = W_HP * s.tank[i].hp + W_LVL * s.tank[i].level;
+        else m = -(W_DEAD + W_RESPAWN * respawn_in(s, i));
+        v += (seat_of(i) == seat) ? m : -m;
+    }
+    v += W_KILL * double(s.kills[seat] - s.kills[opp]);
+    v += W_STAR * double(s.stars_eaten[seat] - s.stars_eaten[opp]);
+
+    const int* potToEnemy = g_potTo[opp];   // 我方坦克用
+    const int* potToMine = g_potTo[seat];   // 敌方坦克用
+
+    // 预期还能对基地打出多少伤害：越早到位、射速越高越好。
+    // 0 级的快速型/装甲型开炮后要装填，射速只有火力型的一半——所以火力型才是主攻手。
+    const double T = double(std::max(0, s.P.max_turns - s.turn));
+    double offMe = 0.0, offOpp = 0.0;
+    {
+        double b1 = 0.0, b2 = 0.0;
+        for (int i = 0; i < 6; ++i) {
+            if (seat_of(i) != seat || !s.tank[i].alive) continue;
+            const double setup = std::min(potToEnemy[s.tank[i].pos], 160) / 2.0;
+            const double rate = 1.0 / (1.0 + double(reload_turns(s, i)));
+            const double val = std::max(0.0, T - setup) * rate;
+            if (val > b1) { b2 = b1; b1 = val; }
+            else if (val > b2) b2 = val;
+        }
+        offMe = b1 + 0.25 * b2;
+    }
+    {
+        double b1 = 0.0, b2 = 0.0;
+        for (int i = 0; i < 6; ++i) {
+            if (seat_of(i) == seat || !s.tank[i].alive) continue;
+            const double setup = std::min(potToMine[s.tank[i].pos], 160) / 2.0;
+            const double rate = 1.0 / (1.0 + double(reload_turns(s, i)));
+            const double val = std::max(0.0, T - setup) * rate;
+            if (val > b1) { b2 = b1; b1 = val; }
+            else if (val > b2) b2 = val;
+        }
+        offOpp = b1 + 0.25 * b2;
+    }
+    v += W_DMG * (offMe - offOpp);
+
+    // 追击：逼近那些威胁我基地的敌车
+    for (int j = 0; j < 6; ++j) {
+        if (seat_of(j) == seat || !s.tank[j].alive) continue;
+        const int pj = potToMine[s.tank[j].pos];
+        if (pj >= 14) continue;
+        int dmin = 99;
+        for (int i = 0; i < 6; ++i) {
+            if (seat_of(i) != seat || !s.tank[i].alive) continue;
+            const int d = std::abs(cell_x(s.tank[i].pos) - cell_x(s.tank[j].pos)) +
+                          std::abs(cell_y(s.tank[i].pos) - cell_y(s.tank[j].pos));
+            dmin = std::min(dmin, d);
+        }
+        v -= W_CHASE * double(14 - pj) / 14.0 * double(std::min(dmin, 15));
+    }
+    // 暴露度
+    for (int i = 0; i < 6; ++i) {
+        if (seat_of(i) != seat || !s.tank[i].alive) continue;
+        int cnt = 0;
+        for (int j = 0; j < 6; ++j) {
+            if (seat_of(j) == seat || !s.tank[j].alive) continue;
+            if (clearShot(s, s.tank[j].pos, s.tank[i].pos)) ++cnt;
+        }
+        v -= W_EXP * double(cnt);
+    }
+    // 星星
+    if (s.star_mask) {
+        ensureStar(s);
+        for (int i = 0; i < 6; ++i) {
+            if (!s.tank[i].alive) continue;
+            const int d = std::min(g_starDist[s.tank[i].pos], 40);
+            if (seat_of(i) == seat) v -= W_STARP * double(d);
+            else v += W_STARP * double(d);
+        }
+    }
+    return v;
+}
+
+// ==================== 搜索 ====================
+static double planEval(const State& root, int seat, const Orders& mine, const Orders& theirs) {
+    State t = root;
+    step_as(t, seat, mine, theirs);
+    return evalState(t, seat);
+}
+
+static Orders bestResponse(const State& root, int seat, const Orders& other, int rounds, Orders cur = Orders{}) {
+    for (int r = 0; r < rounds; ++r) {
+        bool changed = false;
+        for (int ty = 0; ty < 3; ++ty) {
+            const int i = tank_id(seat, ty);
+            if (!root.tank[i].alive) { cur.cmd[ty] = STAY; continue; }
+            Cmd list[N_CMDS];
+            const int n = legal_commands(root, i, list);
+            const Cmd keep = cur.cmd[ty];
+            double bestv = -1e18;
+            Cmd bestc = keep;
+            for (int k = 0; k < n; ++k) {
+                cur.cmd[ty] = list[k];
+                const double v = planEval(root, seat, cur, other);
+                if (v > bestv) { bestv = v; bestc = list[k]; }
+            }
+            cur.cmd[ty] = bestc;
+            if (bestc != keep) changed = true;
+        }
+        if (!changed) break;
+    }
+    return cur;
+}
+
+// 每辆车按"其它车不动"的评估排序，取前 K 条
+static void topCommands(const State& root, int seat, const Orders& other, Cmd out[3][8], int K, int cnt[3]) {
+    for (int ty = 0; ty < 3; ++ty) {
+        const int i = tank_id(seat, ty);
+        cnt[ty] = 1;
+        if (!root.tank[i].alive) { out[ty][0] = STAY; continue; }
+        Cmd list[N_CMDS];
+        const int n = legal_commands(root, i, list);
+        double sc[N_CMDS];
+        Orders probe;
+        for (int k = 0; k < n; ++k) {
+            probe.cmd[ty] = list[k];
+            sc[k] = planEval(root, seat, probe, other);
+        }
+        int idx[N_CMDS];
+        for (int k = 0; k < n; ++k) idx[k] = k;
+        const int kk = std::min(n, K);
+        for (int a = 0; a < kk; ++a) {
+            int best = a;
+            for (int b = a + 1; b < n; ++b)
+                if (sc[idx[b]] > sc[idx[best]]) best = b;
+            std::swap(idx[a], idx[best]);
+            out[ty][a] = list[idx[a]];
+        }
+        cnt[ty] = kk;
+    }
+}
+
+// 主攻手策略：对着对方基地推进/开炮。搜索有时候会让所有车都"等"，
+// 所以给指定的一辆车留一条明确的进攻指令作为兜底。
+static int dirToBase(const State& s, int pos, int tgt) {
+    const int x0 = cell_x(pos), y0 = cell_y(pos), x1 = cell_x(tgt), y1 = cell_y(tgt);
+    if (x0 == x1 && y0 != y1) return (y1 > y0) ? DOWN : UP;
+    if (y0 == y1 && x0 != x1) return (x1 > x0) ? RIGHT : LEFT;
+    return -1;
+}
+
+static Cmd attackerCmd(const State& s, int me, int i) {
+    if (!s.tank[i].alive) return STAY;
+    const int tgt = s.base_pos[1 - me];
+    const int pos = s.tank[i].pos;
+    const int d = dirToBase(s, pos, tgt);
+    if (d >= 0) {
+        const int lb = lineBricksTo(s, pos, tgt);
+        if (lb < INF && can_fire(s, i)) return cmd_fire(d);   // 打砖或直接打基地
+    }
+    // 朝"能打到基地"代价最小的邻格走；那一格是砖就先打掉
+    int bestd = -1, bestv = g_potTo[1 - me][pos];
+    for (int k = 0; k < 4; ++k) {
+        const int n = pos + DIR_DELTA[k];
+        const uint8_t g = s.grid[n];
+        if (g != EMPTY && g != BRICK) continue;
+        if (tank_at(s, n) >= 0) continue;
+        if (g_potTo[1 - me][n] < bestv) { bestv = g_potTo[1 - me][n]; bestd = k; }
+    }
+    if (bestd < 0) return STAY;
+    if (s.grid[pos + DIR_DELTA[bestd]] == BRICK) {
+        if (can_fire(s, i)) return cmd_fire(bestd);
+        return STAY;
+    }
+    return cmd_move(bestd);
+}
+
+void init(const State& s, int me) {
+    g_me = me;
+    g_opp = 1 - me;
+    g_potValid = false;
+    g_starValid = false;
+    (void)s;
+}
+
+Orders decide(const State& s, int me) {
+    g_me = me;
+    g_opp = 1 - me;
+    g_potValid = false;
+    g_starValid = false;
+    ensurePot(s);
+
+    const Orders stay;
+    // 1) 基准：几轮 best-response 迭代
+    Orders opp = bestResponse(s, g_opp, stay, 2);
+    Orders mine = bestResponse(s, me, opp, 3);
+    for (int it = 0; it < 3; ++it) {
+        Orders no = bestResponse(s, g_opp, mine, 2, opp);
+        if (no == opp) break;
+        opp = no;
+        mine = bestResponse(s, me, opp, 3, mine);
+    }
+
+    // 2) 一层 minimax：枚举我方候选组合，每个都算对手的最佳应对
+    const int K = 5;
+    Cmd cand[3][8];
+    int cnt[3];
+    topCommands(s, me, opp, cand, K, cnt);
+    const int n0 = cnt[0], n1 = cnt[1], n2 = cnt[2];
+
+    double bestv = -1e18;
+    Orders best = mine;
+    int evals = 0;
+    bool stop = false;
+    for (int a = 0; a < n0 && !stop; ++a)
+        for (int b = 0; b < n1 && !stop; ++b)
+            for (int c = 0; c < n2; ++c) {
+                Orders M;
+                M.cmd[0] = cand[0][a];
+                M.cmd[1] = cand[1][b];
+                M.cmd[2] = cand[2][c];
+                Orders R = bestResponse(s, g_opp, M, 1, opp);
+                const double v = planEval(s, me, M, R);
+                ++evals;
+                if (v > bestv) { bestv = v; best = M; }
+                if ((evals & 7) == 0 && tank::budget_left() < 6.0) { stop = true; break; }
+            }
+
+    // 3) 兜底：如果搜索让主攻手原地不动，就让它按进攻策略走
+    int atk = -1;
+    double atkScore = -1e18;
+    for (int ty = 0; ty < 3; ++ty) {
+        const int i = tank_id(me, ty);
+        if (!s.tank[i].alive) continue;
+        const double rate = 1.0 / (1.0 + double(reload_turns(s, i)));
+        const double score = rate * double(200 - std::min(g_potTo[1 - me][s.tank[i].pos], 200));
+        if (score > atkScore) { atkScore = score; atk = i; }
+    }
+    if (atk >= 0) {
+        const int ty = type_of(atk);
+        if (best.cmd[ty] == STAY) {
+            const Cmd pol = attackerCmd(s, me, atk);
+            if (pol != STAY) {
+                Orders probe = best;
+                probe.cmd[ty] = pol;
+                const Orders R = bestResponse(s, g_opp, probe, 1, opp);
+                if (planEval(s, me, probe, R) > planEval(s, me, best, R)) best = probe;
+            }
+        }
+    }
+    return best;
+}
+}  // namespace m_deepseek
+
 }  // namespace v2_opp_models
 
 #if defined(__clang__)
@@ -2994,7 +3739,7 @@ struct PredInput {
 };
 
 struct OppPredictState {
-    static constexpr int N_MODELS = 6;
+    static constexpr int N_MODELS = 8;
     static constexpr int HIT_WIN = 8;
 
     int me = 0;
@@ -3023,21 +3768,25 @@ struct OppPredictState {
             case 3: v2_opp_models::m_sol::init(s0, opp_seat); break;
             case 4: v2_opp_models::m_opus::init(s0, opp_seat); break;
             case 5: v2_opp_models::m_baseline::init(s0, opp_seat); break;
+            case 6: v2_opp_models::m_doubao::init(s0, opp_seat); break;
+            case 7: v2_opp_models::m_deepseek::init(s0, opp_seat); break;
             default: break;
         }
     }
 
-    static tank::Orders run_model(int k, const tank::State& s, int opp_seat) {
+    tank::Orders run_model(int k, const tank::State& s, int opp_seat) const {
         switch (k) {
             case 0: return v2_opp_models::m_astra::decide(s, opp_seat);
             case 1: return v2_opp_models::m_soluf::decide(s, opp_seat);
             case 2:
                 v2_opp_models::m_gemini::g_start_used = tank::budget_used();
-                v2_opp_models::m_gemini::g_cap_ms = (s.turn == 0) ? 22.0 : 22.0;
+                v2_opp_models::m_gemini::g_cap_ms = (post[2] >= 0.60) ? 26.0 : 20.0;
                 return v2_opp_models::m_gemini::decide(s, opp_seat);
             case 3: return v2_opp_models::m_sol::decide(s, opp_seat);
             case 4: return v2_opp_models::m_opus::decide(s, opp_seat);
             case 5: return v2_opp_models::m_baseline::decide(s, opp_seat);
+            case 6: return v2_opp_models::m_doubao::decide(s, opp_seat);
+            case 7: return v2_opp_models::m_deepseek::decide(s, opp_seat);
             default: return tank::Orders{};
         }
     }
@@ -3074,10 +3823,11 @@ struct OppPredictState {
         }
     }
 
-    // 模型 CPU 开销档位（低到高）：Baseline(0.08ms) < Opus(0.5ms) < Sol(2ms) < SolUF(5ms) < Astra(7ms) < Gemini(20ms)
-    // 并列时优先探测最便宜的模型，避免把昂贵的 Gemini 误跑在其它对手身上吃光 50ms 预算！
+    // 模型 CPU 开销档位（低到高）：
+    // Doubao(0.02ms) < Baseline(0.06ms) < Opus(0.5ms) < DeepSeek(2.5ms) < Sol(3.5ms) < SolUF(12ms) < Astra(7ms) < Gemini(20ms)
+    // 注：将 SolUF 放在 Astra 前一位并在 Turn 1 允许跑 6 个（前 5 个合计仅 ~6.6ms），防止 SolUF 被 Opus/Sol 偶然同走法遮蔽。
     static int model_cost_rank(int k) {
-        static constexpr int rank[N_MODELS] = {4, 3, 5, 2, 1, 0};
+        static constexpr int rank[N_MODELS] = {6, 5, 7, 4, 2, 1, 0, 3};
         return rank[k];
     }
 
@@ -3106,9 +3856,9 @@ struct OppPredictState {
         }
         initialized = true;
         const int opp = 1 - my_seat;
-        // 初始先验：Unknown 0.22，6 个已知原型各 0.13（以 Unknown=0 为对数锚点）
+        // 初始先验：Unknown 0.20，8 个已知原型各 0.10（以 Unknown=0 为对数锚点）
         logp_unk = 0.0;
-        const double init_ll = std::log(0.13 / 0.22);
+        const double init_ll = std::log(0.10 / 0.20);
         for (int k = 0; k < N_MODELS; ++k) {
             logp[k] = init_ll;
             has_pred[k] = false;
@@ -3169,8 +3919,7 @@ struct OppPredictState {
         // 清空本回合预测标记
         for (int k = 0; k < N_MODELS; ++k) has_pred[k] = false;
 
-        // Turn 0：跑 5 个快速原型（跳过最慢的 Gemini ~20ms，仅同步其位置历史）控制首回合 <35ms，
-        // 若其余模型首回合未命中，Turn 1 会自动以同步后的 Gemini 为首选并快速锁定。
+        // Turn 0：跑其余 7 个较快的原型（跳过最慢的 Gemini，仅同步其位置历史），记录首回合预测。
         if (s.turn == 0) {
             for (int k = 0; k < N_MODELS; ++k) {
                 if (k == 2) {
@@ -3184,27 +3933,26 @@ struct OppPredictState {
             return out;
         }
 
-        // 找后验排序：并列时优先最便宜的模型（Baseline -> Opus -> Sol -> SolUF -> Astra -> Gemini），
-        // 避免昂贵的 Gemini 在并列期抢占预算。
-        int order[N_MODELS] = {0, 1, 2, 3, 4, 5};
+        // 找后验排序：并列时优先最便宜的模型，避免昂贵的 Gemini 在并列期抢占预算。
+        int order[N_MODELS] = {0, 1, 2, 3, 4, 5, 6, 7};
         std::sort(order, order + N_MODELS, [&](int a, int b) {
             if (std::abs(post[a] - post[b]) > 1e-6) return post[a] > post[b];
             return model_cost_rank(a) < model_cost_rank(b);
         });
         const double top_p = post[order[0]];
-        // 若已知模型仍有希望（post_unk < 0.72 且 top_p >= 0.08）：
-        // - Turn 1 并列消歧期：一次跑最多 4 个廉价模型（baseline/Opus/Sol/SolUF，共 ~7.6ms），避免 SolUF 被 Opus 偶然命中遮蔽；
+        // 若已知模型仍有希望（post_unk < 0.72 且 top_p >= 0.06）：
+        // - Turn 1 并列消歧期：一次最多跑 6 个较便宜的模型快速破平；
         // - Turn 2..5 并列期：跑最多 3 个；
         // - 锁定期：每回合仅跑 1 个主导模型（若主导模型刚失误一次，允许顺手校验第 2 名以防切错）。
-        const bool tied = (top_p >= 0.08 && post_unk < 0.72 && post[order[1]] >= 0.50 * top_p);
+        const bool tied = (top_p >= 0.06 && post_unk < 0.72 && post[order[1]] >= 0.50 * top_p);
         const int dom0 = order[0];
         const int last_slot = (hit_pos[dom0] + HIT_WIN - 1) % HIT_WIN;
         const bool dom_just_missed = (hit_cnt[dom0] >= 1 && hit_buf[dom0][last_slot] == 0);
-        const int max_run = (tied && s.turn == 1) ? 4 : ((tied && s.turn <= 5) ? 3 : (dom_just_missed ? 2 : 1));
+        const int max_run = (tied && s.turn == 1) ? 6 : ((tied && s.turn <= 5) ? 3 : (dom_just_missed ? 2 : 1));
         int ran = 0;
         for (int idx = 0; idx < N_MODELS; ++idx) {
             const int k = order[idx];
-            const bool eligible = (post_unk < 0.72 && post[k] >= 0.08 &&
+            const bool eligible = (post_unk < 0.72 && post[k] >= 0.06 &&
                                    (post[k] >= 0.45 * top_p || (dom_just_missed && idx == 1)));
             // 消歧期若已经跑了至少 1 个模型，不再在同一回合补跑昂贵的 Gemini(k==2) 或 Astra(k==0)
             const bool allow_extra = (ran == 0) || (k != 2 && (k != 0 || tank::budget_left() > 36.0));
@@ -3264,7 +4012,9 @@ inline OppPredictState& opp_predict_state() {
 //     2) 终局精确必胜边界与平局击毁/吃星权重切换，以及终局无效星剪枝；
 //   - 保留已完成行保护的安全 CPU 预算守卫（10ms 余量，0 超预算）与 48 轮精确 FP 求解；
 //   - 在线对手预测利用（TacticalPred）：预测列强制入浅/深矩阵 + 双起点 Best-Response 及单车变体注入 +
-//     锁定预测时聚焦 14×4 2-ply 反制深搜 + 校准刻度的 Delta_exploit 门控贝叶斯混合。
+//     锁定预测时聚焦 14×4 2-ply 反制深搜 + 校准刻度的 Delta_exploit 门控贝叶斯混合；
+//   - 基地同轴炮线友军挡线处理：被队友挡住射线的坦克不给 close 攻城加分并轻罚拥堵，
+//     促使后车主动绕翼；根层风险权重默认 0.15。
 
 
 #include <algorithm>
@@ -3287,7 +4037,7 @@ struct TacticalParams {
     int rounds = 12;          // V2_T_ROUNDS：根层同时累计遗憾迭代轮数
     int width3 = 7;           // V2_T_WIDTH3：2 层嵌套子博弈的根行列上限（7×7，避开垃圾列污染 worst）
     int recur = 3;            // V2_T_RECUR：子博弈同时候选迭代轮数
-    int risk_pm = 200;        // V2_T_RISK：根层最坏值风险权重（千分比，0.20）
+    int risk_pm = 150;        // V2_T_RISK：根层最坏值风险权重（千分比，0.15）
     int weight3_pm = 650;     // V2_T_WEIGHT3：2 层嵌套值修正权重（千分比，0.65）
     int pred_w_pm = 880;      // V2_T_PRED_W：预测利用最大混合权重（千分比）
     int guard = 1;            // V2_T_GUARD：1=启用主动守家分工（FIRE 优先）；0=关
@@ -3566,9 +4316,25 @@ inline float evaluate_tac(EngineState& es, const tank::State& s) {
         const int p = t.pos;
         ready[i] = tank::can_fire(s, i);
         const float a = es.route(s, mode, 1 - side)[p];
-        close[i] = (a < 0.5f);
+        // 若己方坦克挡在自己与敌方基地的同轴炮线上，不能直接打基地，不给 close 加分并轻罚拥堵，
+        // 迫使后车主动绕翼多点夹击，消除双车排队发呆僵局。
+        bool ally_blocked_base = false;
+        const int tgt = s.base_pos[1 - side];
+        const int bdir = axis(p, tgt);
+        if (a < 0.5f && bdir >= 0) {
+            const int bd = tank::DIR_DELTA[bdir];
+            for (int u = p + bd; u != tgt; u += bd) {
+                const int occ = tank::tank_at(s, u);
+                if (occ >= 0 && tank::seat_of(occ) == side) {
+                    ally_blocked_base = true;
+                    break;
+                }
+            }
+        }
+        close[i] = (a < 0.5f) && !ally_blocked_base;
         const float rate = (tank::type_of(i) == tank::FIRE || t.level > 0) ? 1.0f : 0.55f;
         float v = 1.15f + 0.58f * float(t.hp - 1) + (t.level > 0 ? 0.62f : 0.0f);
+        if (ally_blocked_base) v -= 0.22f;
         if (task.goal == HOLD) {
             v += 0.15f * (task.defence[task.initial] - task.defence[p]);
             if (ready[i]) v += 0.12f;
@@ -3939,7 +4705,7 @@ inline TacticalParams init_tactical_params() {
     p.rounds = env_int("V2_T_ROUNDS", 12, 4, 24);
     p.width3 = env_int("V2_T_WIDTH3", 7, 0, 16);
     p.recur = env_int("V2_T_RECUR", 3, 2, 8);
-    p.risk_pm = env_int("V2_T_RISK", 200, 0, 1000);
+    p.risk_pm = env_int("V2_T_RISK", 150, 0, 1000);
     p.weight3_pm = env_int("V2_T_WEIGHT3", 650, 0, 1000);
     p.pred_w_pm = env_int("V2_T_PRED_W", 880, 0, 1000);
     p.guard = env_int("V2_T_GUARD", 1, 0, 1);
