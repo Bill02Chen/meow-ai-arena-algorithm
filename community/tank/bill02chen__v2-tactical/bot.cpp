@@ -2,9 +2,9 @@
 //
 // 本文件由开发期的多个内部模块拼成一个翻译单元，分节注释标出边界：
 //   * 内核封装：官方 tank.hpp 的薄转发层（不复制规则）；
-//   * 在线对手模型：8 份官方 bot 源码的内嵌副本 + 贝叶斯后验预测；
+//   * 在线对手模型：8 份官方 bot 源码与官方 sparring 策略改造副本（共 9 个内嵌模型），配合贝叶斯后验预测；
 //   * 战术搜索引擎：动态寻路缓存、防守阵位、机会成本星分配、同时行动候选/矩阵、
-//     2 层嵌套子博弈、终局证书、CPU 预算守卫与预测利用；
+//     2 层嵌套子博弈、终局证书、CPU 预算守卫与预测利用（含锁定联合枚举）；
 //   * 独立运行层：init / decide 入口，默认参数即提交参数。
 //
 // 来源声明（MIT License）：
@@ -19,8 +19,11 @@
 //       Official Baseline       tank/workspace/baseline.cpp
 //       Doubao-Seed-Evolving    tank/bots/half2/doubao-seed-evolving.cpp
 //       DeepSeek V4.1 Flash     tank/bots/half2/deepseek-v4.1-flash.cpp
-//     以上文件来自官方仓库，本仓库不包含；它们只以对手座位调用 init/decide，用来预测对手动作。
-//   - 其余代码（战术搜索、同时行动矩阵求解、在线对手后验、聚焦深搜与预测利用）为本投稿原创，按 MIT 发布。
+//   - 内嵌官方 sparring 策略的改造副本（上游 tank/tournament/sparring.cpp，MIT License），
+//     仅用于公开状态下的对手动作预测；移除了默认关闭的 IBR/调试分支以控制体积，并拆分真实根历史推进
+//     与带 CPU 预算中止保护的搜索函数。改造说明见下方 sparring 模型分节注释。
+//   - 以上官方文件均来自 meow-ai-arena 仓库，本仓库不包含；它们只以对手座位调用 init/decide 来预测对手动作。
+//   - 其余代码（战术搜索、同时行动矩阵求解、在线贝叶斯后验、预测利用、锁定联合枚举等）为本投稿原创，按 MIT 发布。
 //
 // 运行时只使用公开 State、局内历史与预算（另读少量可选环境变量，默认值即提交参数）；
 // 不读写文件、不联网、不启动其他进程、不使用线程。
@@ -72,9 +75,9 @@ inline void step(State& s, const Orders& a, const Orders& b, EventLog* log = nul
 // 在线多原型对手建模与贝叶斯后验预测层（仅使用公开 State，无隐藏信息）。
 //
 // 来源声明（MIT License）：
-//   下方独立命名空间内嵌 8 份官方公开 bot 源码的副本（来自官方 meow-ai-arena 仓库，
-//   上游路径 tank/bots/half2/ 与 tank/workspace/baseline.cpp；本仓库不包含这些文件），
-//   仅用于根据公开局面 State 预测对手动作：
+//   下方独立命名空间内嵌以下官方公开源码的副本（来自官方 meow-ai-arena 仓库；
+//   上游路径 tank/bots/half2/、tank/workspace/baseline.cpp、tank/tournament/sparring.cpp；
+//   本仓库不包含这些上游文件），仅用于根据公开局面 State 预测对手动作：
 //     0. GPT-6 Astra            (上游 tank/bots/half2/gpt-6-astra.cpp)
 //     1. GPT-6.1 Sol-Ultrafast  (上游 tank/bots/half2/gpt-6.1-sol-ultrafast.cpp)
 //     2. Gemini 4 Argon         (上游 tank/bots/half2/gemini-4-argon.cpp)
@@ -83,22 +86,779 @@ inline void step(State& s, const Orders& a, const Orders& b, EventLog* log = nul
 //     5. Official Baseline      (上游 tank/workspace/baseline.cpp)
 //     6. Doubao-Seed-Evolving   (上游 tank/bots/half2/doubao-seed-evolving.cpp)
 //     7. DeepSeek V4.1 Flash    (上游 tank/bots/half2/deepseek-v4.1-flash.cpp)
+//     8. Official Sparring      (上游 tank/tournament/sparring.cpp；本投稿的改造副本，见下方 sparring 模型分节)
 //
 // 工作原理：
-//   - 首回合（首回合预算 2000 CPU ms）：按成本从低到高运行 7 个较快的原型（跳过最慢的 Gemini 并
-//     同步其位置历史），在对手座位 (1-me) 调用 init/decide 记录预测，不在首回合激进利用。
+//   - 首回合（首回合预算 2000 CPU ms）：运行全部 8 个原型（含 Gemini）并尝试运行 sparring 改造副本，
+//     记录首回合预测，不在首回合激进利用。
 //   - 后续每回合：
 //     1) 精确转移校验（~0.01 ms）：用 tank::step_as(prev_state, me, prev_mine, last_pred[k]) == s
 //        判断上一回合各模型预测是否精确命中真实状态转移，以 Unknown=0 为固定锚点仅更新已校验模型的
 //        对数似然比（+log(0.90/0.18) / log(0.05/0.18)，夹在 [-8, +10]）及 8 回合滚动命中窗口。
 //     2) VOC/预算调度：并列消歧期（Turn 1 最多 6 个、Turn 2–5 最多 3 个）按成本从低到高校验多个
-//        廉价模型快速破平；锁定期每回合仅运行 1 个主导模型。面对未知对手（如 sparring 或社区 bot）
-//        时 1–2 回合后 Unknown 占优，此后 0 预测开销，100% 退回纯通用稳健搜索（未知对手零劣化）。
+//        廉价模型快速破平；锁定期每回合仅运行 1 个主导模型。面对未知对手（如社区 bot）时 1–2 回合后
+//        Unknown 占优，此后 0 预测开销，100% 退回纯通用稳健搜索（未知对手零劣化）。
 //     3) 利用门控：仅当主导模型（或本回合给出相同预测的高后验模型簇）有效后验 >= 0.45、命中校验 >= 2 次
 //        且滚动命中率 >= 60% 时输出 PredInput 供下方战术搜索引擎做聚焦深搜与
 //        Delta_exploit 门控贝叶斯混合。
+//   - 官方 sparring 策略由独立在线通道探测：首回合尝试运行改造副本；后续回合用去重替代集的转移分辨力
+//     校验其预测，连续 3 次相容且至少 2 次强证据后锁定。锁定期只运行 sparring 模型（单次上限 28 ms，
+//     至少保留 18 ms 预算），其余 8 个模型仅做轻量状态同步；失配会降级重探，短时间内两次失配则本局关闭
+//     该通道。
 
 #include "tank.hpp"
+// 官方 sparring 策略的公开状态精确复现模块（独立命名空间，仅作对手动作预测）。
+//
+// 来源声明（MIT License）：
+//   基于官方 meow-ai-arena 仓库的 `tank/tournament/sparring.cpp`（MIT License，上游文件不随本仓库分发；
+//   赛事默认宏 SP_BUDGET=14000, SP_STARW=90, SP_LVV=70, SP_STAR_REACH=60, SP_DEPTH=6, SP_FFFIX=1）。
+//   本副本的改动：
+//     1) 封装入 `namespace v2_opp_models::m_sparring`，避免全局符号与宏污染；
+//     2) 移除默认关闭的 `SP_METHOD==1`（IBR）与 `SP_DEBUG` 死代码及冗余注释以控制单文件体积；
+//     3) 拆分真实根历史推进 `advance_history` 与搜索 `decide_budgeted`，加入 `last_advanced_turn` 防重入与
+//        每 16 次模拟的 CPU 预算中止保护（中止时标记 incomplete 丢弃半棵树，同时保留已完成的真实根历史）。
+
+#include "tank.hpp"
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+namespace v2_opp_models {
+namespace m_sparring {
+
+using namespace tank;
+
+static constexpr int SP_BUDGET = 14000;
+static constexpr int SP_DEPTH = 6;
+static constexpr int SP_UCB = 80;
+static constexpr int SP_PRIOR_T = 12;
+static constexpr int SP_FPU = 0;
+static constexpr int SP_STARW = 90;
+static constexpr int SP_LVV = 70;
+static constexpr int SP_STAR_REACH = 60;
+static constexpr int SP_TV = 22;
+static constexpr int SP_TV_FIRE = 34;
+static constexpr int SP_THREAT = 40;
+static constexpr int SP_MAX_HUNTERS = 1;
+static constexpr int SP_GUARDS = 1;
+static constexpr int SP_GUARD_RANGE = 48;
+static constexpr int SP_FAR_COST = 3;
+static constexpr int SP_BLOCK_STILL = 0;
+static constexpr int SP_HUNT_MAX = 64;
+static constexpr int SP_SQUASH = 600;
+static constexpr int SP_ROLLOUT_RANDOM = 4;
+
+static constexpr int BIG = 30000;
+static constexpr int MAX_ACTS = 22;
+
+struct Maps {
+    bool valid = false;
+    uint64_t wall_hash = 0;
+    int16_t atk[2][CELLS];
+    int16_t sup[MAX_SUPPLY][CELLS];
+    int n_key[2];
+    int16_t key_cell[2][24];
+    int16_t key_val[2][24];
+};
+static Maps M;
+
+static void flood(const State& s, int16_t* dist) {
+    static int queue[CELLS * 16];
+    int head = 0, tail = 0;
+    for (int c = 0; c < CELLS; ++c)
+        if (dist[c] < BIG) queue[tail++] = c;
+    while (head < tail) {
+        const int c = queue[head++ % (CELLS * 16)];
+        for (int d = 0; d < 4; ++d) {
+            const int n = c + DIR_DELTA[d];
+            const uint8_t g = s.grid[n];
+            if (g != EMPTY && g != BRICK) continue;
+            const int nd = dist[c] + (g == BRICK ? 12 : 4);
+            if (nd < dist[n]) { dist[n] = int16_t(nd); queue[tail++ % (CELLS * 16)] = n; }
+        }
+    }
+}
+
+static void build_maps(const State& s) {
+    if (M.valid && M.wall_hash == s.wall_hash) return;
+    M.valid = true;
+    M.wall_hash = s.wall_hash;
+    for (int seat = 0; seat < 2; ++seat) {
+        int16_t* dist = M.atk[seat];
+        for (int c = 0; c < CELLS; ++c) dist[c] = BIG;
+        M.n_key[seat] = 0;
+        for (int d = 0; d < 4; ++d) {
+            int bricks = 0, k = 1;
+            for (int c = s.base_pos[1 - seat] + DIR_DELTA[d];; c += DIR_DELTA[d], ++k) {
+                const uint8_t g = s.grid[c];
+                if (g == BRICK) {
+                    if (M.n_key[seat] < 24) {
+                        M.key_cell[seat][M.n_key[seat]] = int16_t(c);
+                        M.key_val[seat][M.n_key[seat]++] = int16_t(bricks == 0 ? 16 : 8);
+                    }
+                    dist[c] = int16_t(8 * bricks + 12 + (k > 2 ? 2 * (k - 2) : 0));
+                    ++bricks;
+                    continue;
+                }
+                if (g == WATER) continue;
+                if (g != EMPTY) break;
+                dist[c] = int16_t(8 * bricks + (k > 2 ? 2 * (k - 2) : 0));
+            }
+        }
+        flood(s, dist);
+    }
+    for (int k = 0; k < s.n_supply; ++k) {
+        for (int c = 0; c < CELLS; ++c) M.sup[k][c] = BIG;
+        M.sup[k][s.supply[k]] = 0;
+        flood(s, M.sup[k]);
+    }
+}
+
+static uint8_t root_grid[CELLS];
+static int soon_mask;
+static int16_t atk_of[6][CELLS];
+static int still[6], still_pos[6];
+
+static void build_tank_maps(const State& s) {
+    for (int j = 0; j < 6; ++j) {
+        if (s.tank[j].alive && s.tank[j].pos == still_pos[j]) still[j] += 1;
+        else still[j] = 0;
+        still_pos[j] = s.tank[j].alive ? s.tank[j].pos : -1;
+    }
+    for (int i = 0; i < 6; ++i) {
+        const int seat = i / 3;
+        int16_t* dist = atk_of[i];
+        for (int c = 0; c < CELLS; ++c) dist[c] = BIG;
+        for (int d = 0; d < 4; ++d) {
+            int bricks = 0, k = 1;
+            for (int c = s.base_pos[1 - seat] + DIR_DELTA[d];; c += DIR_DELTA[d], ++k) {
+                const uint8_t g = s.grid[c];
+                if (g == BRICK) {
+                    dist[c] = int16_t(8 * bricks + 12 + (k > 2 ? SP_FAR_COST * (k - 2) : 0));
+                    ++bricks;
+                    continue;
+                }
+                if (g == WATER) continue;
+                if (g != EMPTY) break;
+                dist[c] = int16_t(8 * bricks + (k > 2 ? SP_FAR_COST * (k - 2) : 0));
+                bool blocked = false;
+                for (int j = 0; j < 6; ++j)
+                    blocked |= j != i && s.tank[j].alive && s.tank[j].pos == c && still[j] >= SP_BLOCK_STILL;
+                if (blocked) break;
+            }
+        }
+        static int queue[CELLS * 16];
+        static int16_t extra[CELLS];
+        for (int c = 0; c < CELLS; ++c) extra[c] = 0;
+        for (int j = 0; j < 6; ++j)
+            if (j != i && s.tank[j].alive) extra[s.tank[j].pos] = int16_t(still[j] >= 3 ? 24 : 8);
+        int head = 0, tail = 0;
+        for (int c = 0; c < CELLS; ++c)
+            if (dist[c] < BIG) queue[tail++] = c;
+        while (head < tail) {
+            const int c = queue[head++ % (CELLS * 16)];
+            for (int d = 0; d < 4; ++d) {
+                const int n = c + DIR_DELTA[d];
+                const uint8_t g = s.grid[n];
+                if (g != EMPTY && g != BRICK) continue;
+                const int nd = dist[c] + (g == BRICK ? 12 : 4) + extra[c];
+                if (nd < dist[n]) { dist[n] = int16_t(nd); queue[tail++ % (CELLS * 16)] = n; }
+            }
+        }
+    }
+}
+
+static inline int progress_cost(int i, int pos) {
+    int a = atk_of[i][pos];
+    if (a > 240) a = 240;
+    return i % 3 == FAST ? a * 5 / 8 : a;
+}
+
+static int root_me;
+static int hunt_target[6];
+static int16_t hunt_map[3][CELLS];
+static int16_t post_map[CELLS];
+static bool holding[6];
+static int prev_target[3];
+
+static int stale_turns;
+static int stale_hp[2], stale_kills[2];
+static uint64_t stale_walls;
+
+static void assign_roles(const State& s, int me) {
+    if (s.base_hp[0] != stale_hp[0] || s.base_hp[1] != stale_hp[1] || s.kills[0] != stale_kills[0] ||
+        s.kills[1] != stale_kills[1] || s.wall_hash != stale_walls) {
+        stale_turns = 0;
+        stale_hp[0] = s.base_hp[0]; stale_hp[1] = s.base_hp[1];
+        stale_kills[0] = s.kills[0]; stale_kills[1] = s.kills[1];
+        stale_walls = s.wall_hash;
+    } else {
+        stale_turns += 1;
+    }
+    int max_hunters = SP_MAX_HUNTERS;
+    if (stale_turns >= 10 && max_hunters > 1) max_hunters = 1;
+    if (stale_turns >= 30) max_hunters = 0;
+    int n_hunters = 0;
+    root_me = me;
+    for (int i = 0; i < 6; ++i) { hunt_target[i] = -1; holding[i] = false; }
+    const int foe0 = 3 * (1 - me);
+    int threat[3], threat_cost[3], n = 0;
+    for (int k = 0; k < 3; ++k) {
+        if (!s.tank[foe0 + k].alive) continue;
+        int c = M.atk[1 - me][s.tank[foe0 + k].pos];
+        if (k == FAST) c = c * 5 / 8;
+        if (c > SP_THREAT) continue;
+        int at = n++;
+        while (at > 0 && threat_cost[at - 1] > c) {
+            threat[at] = threat[at - 1];
+            threat_cost[at] = threat_cost[at - 1];
+            --at;
+        }
+        threat[at] = k;
+        threat_cost[at] = c;
+    }
+    bool used[3] = {};
+    int now_target[3] = {-1, -1, -1};
+    for (int q = 0; q < n && n_hunters < max_hunters; ++q) {
+        const int k = threat[q], foe = foe0 + k;
+        int16_t* dist = hunt_map[k];
+        for (int c = 0; c < CELLS; ++c) dist[c] = BIG;
+        for (int d = 0; d < 4; ++d) {
+            int steps = 1;
+            for (int c = s.tank[foe].pos + DIR_DELTA[d]; s.grid[c] == EMPTY || s.grid[c] == WATER;
+                 c += DIR_DELTA[d], ++steps)
+                if (s.grid[c] == EMPTY) dist[c] = int16_t(steps <= 2 ? 0 : 2 * (steps - 2));
+        }
+        flood(s, dist);
+        int best = -1, best_eta = SP_HUNT_MAX;
+        for (int t = 0; t < 3; ++t) {
+            if (used[t]) continue;
+            const int i = 3 * me + t;
+            const bool alive = s.tank[i].alive;
+            const int pos = alive ? s.tank[i].pos : s.spawn[i];
+            int eta = dist[pos] >= BIG ? BIG : (t == FAST ? dist[pos] * 5 / 8 : dist[pos]);
+            if (!alive) eta += 4 * respawn_in(s, i);
+            if (alive && progress_cost(i, pos) <= 4 && eta > 8) continue;
+            if (prev_target[t] == foe) eta -= 8;
+            if (!(t == ARMOR)) eta += 12;
+            if (eta < best_eta) { best_eta = eta; best = t; }
+        }
+        if (best >= 0) {
+            ++n_hunters;
+            used[best] = true;
+            hunt_target[3 * me + best] = foe;
+            now_target[best] = foe;
+        }
+    }
+    for (int t = 0; t < 3; ++t) prev_target[t] = now_target[t];
+    {
+        bool coming = false;
+        for (int k = 0; k < 3; ++k) {
+            if (!s.tank[foe0 + k].alive) continue;
+            int c = M.atk[1 - me][s.tank[foe0 + k].pos];
+            if (k == FAST) c = c * 5 / 8;
+            coming |= c <= SP_GUARD_RANGE;
+        }
+        static const int order[3] = {ARMOR, FAST, FIRE};
+        const int n_guards = SP_GUARDS;
+        for (int q = 0; q < n_guards && q < 3; ++q) {
+            const int i = 3 * me + order[q];
+            if (coming && hunt_target[i] < 0 && stale_turns < 30) holding[i] = true;
+        }
+        for (int c = 0; c < CELLS; ++c) post_map[c] = BIG;
+        const int fwd = me == 0 ? UP : DOWN;
+        const int post = s.base_pos[me] + 3 * DIR_DELTA[fwd];
+        for (int d = 0; d < 4; ++d) {
+            const int c = post + DIR_DELTA[d];
+            if (s.grid[c] == EMPTY) post_map[c] = 0;
+        }
+        if (s.grid[post] == EMPTY) post_map[post] = 0;
+        flood(s, post_map);
+    }
+}
+
+static inline int tank_cost(const State& s, int i, int pos) {
+    const int target = hunt_target[i];
+    if (holding[i]) { const int a = post_map[pos]; return a > 240 ? 240 : (i % 3 == FAST ? a * 5 / 8 : a); }
+    if (target < 0) return progress_cost(i, pos);
+    if (!s.tank[target].alive) return 0;
+    int a = hunt_map[target % 3][pos];
+    if (a > 240) a = 240;
+    return i % 3 == FAST ? a * 5 / 8 : a;
+}
+
+static int evaluate(const State& s) {
+    if (s.done) {
+        if (s.winner < 0) return 0;
+        return (s.winner == 0 ? 6000 : -6000) + 10 * (s.base_hp[0] - s.base_hp[1]);
+    }
+    static const int tv[3] = {SP_TV, SP_TV_FIRE, SP_TV};
+    int e[2] = {0, 0};
+    for (int seat = 0; seat < 2; ++seat) {
+        e[seat] += 100 * s.base_hp[seat] + 8 * s.kills[seat] + 2 * s.stars_eaten[seat];
+        for (int k = 0; k < M.n_key[seat]; ++k)
+            if (s.grid[M.key_cell[seat][k]] != BRICK && root_grid[M.key_cell[seat][k]] == BRICK)
+                e[seat] += M.key_val[seat][k];
+    }
+    for (int i = 0; i < 6; ++i) {
+        const Tank& t = s.tank[i];
+        const int seat = i / 3, type = i % 3;
+        if (t.alive) {
+            e[seat] -= tv[type] * tank_cost(s, i, t.pos) / 4;
+            e[seat] += 15 * (t.hp - 1) + SP_LVV * t.level;
+        } else {
+            e[seat] -= tv[type] * (tank_cost(s, i, s.spawn[i]) + 4 * respawn_in(s, i)) / 4 + 10;
+        }
+    }
+    const int mask = s.star_mask | soon_mask;
+    if (mask) {
+        for (int k = 0; k < s.n_supply; ++k) {
+            if (!((mask >> k) & 1)) continue;
+            for (int seat = 0; seat < 2; ++seat) {
+                int best = BIG;
+                for (int i = 3 * seat; i < 3 * seat + 3; ++i) {
+                    if (!s.tank[i].alive || s.tank[i].level >= s.P.max_level) continue;
+                    int a = M.sup[k][s.tank[i].pos];
+                    if (i % 3 == FAST) a = a * 5 / 8;
+                    if (a < best) best = a;
+                }
+                const int bonus = SP_STARW - best / 2;
+                if (bonus > 0) e[seat] += bonus;
+            }
+        }
+    }
+    for (int b = 0; b < s.n_bullets; ++b) {
+        const Bullet& bl = s.bullet[b];
+        int c = bl.pos;
+        for (int k = 1; k <= 8; ++k) {
+            c += DIR_DELTA[bl.dir];
+            const uint8_t g = s.grid[c];
+            if (g == WATER) continue;
+            if (g == BASE0 || g == BASE1) { e[g - BASE0] -= 70; break; }
+            if (g != EMPTY) break;
+            int v = -1;
+            for (int i = 0; i < 6; ++i)
+                if (s.tank[i].alive && s.tank[i].pos == c) v = i;
+            if (v >= 0) {
+                e[v / 3] -= k <= 2 ? 20 : 5;
+                break;
+            }
+        }
+    }
+    return e[0] - e[1];
+}
+
+struct Scan { bool useful; int prior; bool danger; };
+
+static Scan scan_dir(const State& s, int i, int d) {
+    Scan r{false, 0, false};
+    const int seat = i / 3;
+    int bricks = 0, c = s.tank[i].pos;
+    for (int k = 1; k <= 14; ++k) {
+        c += DIR_DELTA[d];
+        const uint8_t g = s.grid[c];
+        if (g == WATER) continue;
+        if (g == BRICK) {
+            if (bricks == 0) {
+                bool key = false;
+                for (int q = 0; q < M.n_key[seat]; ++q) key |= M.key_cell[seat][q] == c;
+                if (key && k <= 6) { r.useful = true; r.prior = r.prior > 62 ? r.prior : 62; }
+                else if (k <= 2) { r.useful = true; r.prior = r.prior > 30 ? r.prior : 30; }
+            }
+            ++bricks;
+            continue;
+        }
+        if (g == BASE0 + (1 - seat)) {
+            if (k <= 6) { r.useful = true; const int p = 96 - 10 * bricks; r.prior = r.prior > p ? r.prior : p; }
+            break;
+        }
+        if (g == STEEL) {
+            if (bricks == 0 && k <= 2 && s.tank[i].level >= 2 && s.P.level2_steel) {
+                r.useful = true;
+                r.prior = r.prior > 25 ? r.prior : 25;
+            }
+            break;
+        }
+        if (g != EMPTY) break;
+        if (bricks) continue;
+        for (int b = 0; b < s.n_bullets; ++b)
+            if (s.bullet[b].pos == c && s.bullet[b].dir == (d ^ 1) && k <= 6) {
+                r.useful = true;
+                r.danger = true;
+                r.prior = r.prior > 85 ? r.prior : 85;
+            }
+        int v = -1;
+        for (int j = 0; j < 6; ++j)
+            if (s.tank[j].alive && s.tank[j].pos == c) v = j;
+        if (v >= 0) {
+            if (v / 3 == seat) break;
+            r.useful = true;
+            const bool armed = can_fire(s, v);
+            if (k <= 2 && armed) r.danger = true;
+            const int p = k <= 2 ? (armed ? 88 : 99) : (k <= 4 ? 64 : 44);
+            r.prior = r.prior > p ? r.prior : p;
+            break;
+        }
+        if (k <= 5 && !r.useful) {
+            const int side = (d < 2) ? 1 : STRIDE;
+            for (int j = 3 * (1 - seat); j < 3 * (1 - seat) + 3; ++j)
+                if (s.tank[j].alive && (s.tank[j].pos == c + side || s.tank[j].pos == c - side)) {
+                    r.useful = true;
+                    r.prior = 36;
+                }
+        }
+    }
+    return r;
+}
+
+struct Node {
+    int32_t visits;
+    float total;
+    int32_t child[MAX_ACTS];
+    int32_t n[MAX_ACTS];
+    float sum[MAX_ACTS];
+    float p[MAX_ACTS];
+    Cmd act[MAX_ACTS];
+    uint8_t n_acts;
+};
+
+static int goal_cost(const State& s, int i, int pos) {
+    if (hunt_target[i] >= 0) return hunt_map[hunt_target[i] % 3][pos];
+    if (holding[i]) return post_map[pos];
+    int a = atk_of[i][pos];
+    if (s.tank[i].level < s.P.max_level && (s.star_mask | soon_mask)) {
+        for (int k = 0; k < s.n_supply; ++k)
+            if (((s.star_mask | soon_mask) >> k) & 1) {
+                const int b = M.sup[k][pos] + 8;
+                if (b < a && M.sup[k][pos] <= SP_STAR_REACH) a = b;
+            }
+    }
+    return a;
+}
+
+static void build_actions(Node& nd, const State& s, int i) {
+    Cmd list[N_CMDS];
+    const int n = legal_commands(s, i, list);
+    const Tank& t = s.tank[i];
+    Scan sc[4];
+    bool danger = false;
+    for (int d = 0; d < 4; ++d) { sc[d] = scan_dir(s, i, d); danger |= sc[d].danger; }
+    const int here = goal_cost(s, i, t.pos);
+    Cmd acts[N_CMDS];
+    int prior[N_CMDS], m = 0;
+    int ends[N_CMDS], n_ends = 0;
+    for (int k = 0; k < n; ++k) {
+        const Cmd c = list[k];
+        int p;
+        if (c == STAY) {
+            p = 46;
+        } else if (is_fire(c)) {
+            if (!sc[c - 5].useful) continue;
+            p = sc[c - 5].prior;
+        } else if (is_move(c)) {
+            const int to = t.pos + DIR_DELTA[c - 1];
+            p = 50 + (here - goal_cost(s, i, to)) * 2;
+            if (danger && !sc[c - 1].danger && !sc[(c - 1) ^ 1].danger) p += 30;
+        } else {
+            const int d1 = (c - 9) >> 2, d2 = (c - 9) & 3;
+            const int mid = t.pos + DIR_DELTA[d1];
+            if (s.grid[mid] != EMPTY) continue;
+            const int to = mid + DIR_DELTA[d2];
+            if (to == t.pos) {
+                if (!danger || sc[d1].danger || sc[d2].danger) continue;
+                p = 70;
+            } else {
+                if (s.grid[to] != EMPTY) continue;
+                bool dup = false;
+                for (int q = 0; q < n_ends; ++q) dup |= ends[q] == to;
+                if (dup) continue;
+                ends[n_ends++] = to;
+                p = 52 + (here - goal_cost(s, i, to)) * 2;
+                if (danger) p += 20;
+            }
+        }
+        acts[m] = c;
+        prior[m++] = p;
+    }
+    for (int a = 1; a < m; ++a)
+        for (int b = a; b > 0 && prior[b] > prior[b - 1]; --b) {
+            const int tp = prior[b]; prior[b] = prior[b - 1]; prior[b - 1] = tp;
+            const Cmd tc = acts[b]; acts[b] = acts[b - 1]; acts[b - 1] = tc;
+        }
+    if (m > MAX_ACTS) m = MAX_ACTS;
+    nd.n_acts = uint8_t(m);
+    float z = 0;
+    for (int a = 0; a < m; ++a) {
+        nd.act[a] = acts[a];
+        nd.child[a] = -1;
+        nd.n[a] = 0;
+        nd.sum[a] = 0;
+        nd.p[a] = std::exp(float(prior[a] - prior[0]) / float(SP_PRIOR_T));
+        z += nd.p[a];
+    }
+    for (int a = 0; a < m; ++a) nd.p[a] /= z;
+}
+
+static uint64_t rng_state;
+static inline uint32_t rng() {
+    rng_state ^= rng_state << 13;
+    rng_state ^= rng_state >> 7;
+    rng_state ^= rng_state << 17;
+    return uint32_t(rng_state >> 16);
+}
+
+static Cmd rollout_cmd(const State& s, int i) {
+    const Tank& t = s.tank[i];
+    const int seat = i / 3;
+    const uint32_t r = rng();
+    const bool armed = can_fire(s, i);
+    if (armed && (r & 7) != 0) {
+        for (int d = 0; d < 4; ++d) {
+            int c = t.pos, bricks = 0;
+            for (int k = 1; k <= 4; ++k) {
+                c += DIR_DELTA[d];
+                const uint8_t g = s.grid[c];
+                if (g == WATER) continue;
+                if (g == BRICK) { if (++bricks > 1) break; continue; }
+                if (g == BASE0 + (1 - seat)) return cmd_fire(d);
+                if (g != EMPTY) break;
+                if (bricks) continue;
+                int v = -1;
+                for (int j = 0; j < 6; ++j)
+                    if (s.tank[j].alive && s.tank[j].pos == c) v = j;
+                if (v >= 0) {
+                    if (v / 3 != seat && k <= 2) return cmd_fire(d);
+                    break;
+                }
+            }
+        }
+    }
+    const int16_t* dist = hunt_target[i] >= 0 ? hunt_map[hunt_target[i] % 3] : (holding[i] ? post_map : atk_of[i]);
+    int pos = t.pos, dirs[2] = {-1, -1};
+    const int steps = (i % 3 == FAST) ? 2 : 1;
+    for (int k = 0; k < steps; ++k) {
+        int best = -1, best_cost = dist[pos];
+        if (((r >> (8 + 4 * k)) & 15) < 16 / SP_ROLLOUT_RANDOM) {
+            const int d = (r >> (16 + 2 * k)) & 3;
+            if (s.grid[pos + DIR_DELTA[d]] == EMPTY) best = d;
+        } else {
+            for (int d = 0; d < 4; ++d) {
+                const int to = pos + DIR_DELTA[d];
+                if (dist[to] < best_cost) { best_cost = dist[to]; best = d; }
+            }
+        }
+        if (best < 0) break;
+        if (s.grid[pos + DIR_DELTA[best]] == BRICK) {
+            if (k == 0 && armed) return cmd_fire(best);
+            break;
+        }
+        dirs[k] = best;
+        pos += DIR_DELTA[best];
+    }
+    if (dirs[0] < 0) return STAY;
+    if (dirs[1] < 0) return cmd_move(dirs[0]);
+    return cmd_move2(dirs[0], dirs[1]);
+}
+
+static std::vector<Node> pool;
+static int pool_used;
+static int last_advanced_turn = -1;
+static int last_advanced_seat = -1;
+static bool history_broken = false;
+static bool has_cached_pred = false;
+static int cached_turn = -1;
+static Orders cached_pred{};
+
+static inline int new_node() {
+    if (pool_used >= int(pool.size())) return -1;
+    Node& nd = pool[pool_used];
+    nd.visits = 0;
+    nd.total = 0;
+    nd.n_acts = 0;
+    return pool_used++;
+}
+
+static inline int select_action(const Node& nd) {
+    if (nd.visits == 0) return 0;
+    const float sq = std::sqrt(float(nd.visits)) * (SP_UCB / 100.0f);
+    const float fpu = nd.total / float(nd.visits) - SP_FPU / 100.0f;
+    int best = 0;
+    float best_u = -1e9f;
+    for (int a = 0; a < nd.n_acts; ++a) {
+        const float q = nd.n[a] ? nd.sum[a] / float(nd.n[a]) : fpu;
+        const float u = q + sq * nd.p[a] / float(1 + nd.n[a]);
+        if (u > best_u) { best_u = u; best = a; }
+    }
+    return best;
+}
+
+inline void init(const State& s, int me) {
+    M.valid = false;
+    for (int t = 0; t < 3; ++t) prev_target[t] = -1;
+    for (int j = 0; j < 6; ++j) { still[j] = 0; still_pos[j] = -1; }
+    stale_turns = 0;
+    stale_hp[0] = stale_hp[1] = stale_kills[0] = stale_kills[1] = -1;
+    stale_walls = 0;
+    last_advanced_turn = -1;
+    last_advanced_seat = me;
+    history_broken = false;
+    has_cached_pred = false;
+    cached_turn = -1;
+    const size_t want = size_t(SP_BUDGET) / SP_DEPTH * 6 + 64;
+    if (pool.size() != (want < 600000 ? want : 600000)) pool.assign(want < 600000 ? want : 600000, Node{});
+    build_maps(s);
+}
+
+inline bool advance_history(const State& s, int me) {
+    if (history_broken || me != last_advanced_seat) {
+        history_broken = true;
+        return false;
+    }
+    if (s.turn == last_advanced_turn) return true;
+    if (last_advanced_turn >= 0 && s.turn != last_advanced_turn + 1) {
+        history_broken = true;
+        return false;
+    }
+    build_maps(s);
+    build_tank_maps(s);
+    assign_roles(s, me);
+    last_advanced_turn = s.turn;
+    has_cached_pred = false;
+    return true;
+}
+
+inline Orders decide_budgeted(const State& s, int me, double cap_ms, double min_left_ms, bool& completed) {
+    completed = false;
+    if (!advance_history(s, me)) return Orders{};
+    if (has_cached_pred && cached_turn == s.turn) {
+        completed = true;
+        return cached_pred;
+    }
+    const double start_used = tank::budget_used();
+    std::memcpy(root_grid, s.grid, sizeof(root_grid));
+    soon_mask = 0;
+    {
+        const int t = s.turn;
+        int next = s.P.supply_first;
+        if (t >= next) next += ((t - s.P.supply_first) / s.P.supply_period + 1) * s.P.supply_period;
+        if (next - t <= 8) soon_mask = ((1 << s.n_supply) - 1) & ~s.star_mask;
+    }
+    rng_state = 0x9E3779B97F4A7C15ULL ^ (uint64_t(s.turn) * 0x100000001B3ULL) ^ s.wall_hash;
+    for (int k = 0; k < 4; ++k) rng();
+
+    pool_used = 0;
+    int root[6];
+    for (int i = 0; i < 6; ++i) root[i] = new_node();
+
+    int steps = 0, sims = 0;
+    struct Visit { int32_t node; int8_t act; };
+    Visit path[6][SP_DEPTH];
+    int path_len[6];
+    for (;;) {
+        if (steps + SP_DEPTH > SP_BUDGET) break;
+        if ((sims & 15) == 0 && (cap_ms > 0.0 || min_left_ms > 0.0)) {
+            if ((cap_ms > 0.0 && tank::budget_used() - start_used >= cap_ms) ||
+                (min_left_ms > 0.0 && tank::budget_left() < min_left_ms)) {
+                return Orders{};
+            }
+        }
+        State st = s;
+        int cur[6];
+        bool expanded[6] = {};
+        for (int i = 0; i < 6; ++i) { cur[i] = root[i]; path_len[i] = 0; }
+        int e_sum = 0, depth_done = 0;
+        for (int depth = 0; depth < SP_DEPTH && !st.done; ++depth) {
+            Orders o[2];
+            for (int i = 0; i < 6; ++i) {
+                if (!st.tank[i].alive) continue;
+                Cmd c;
+                if (cur[i] >= 0) {
+                    Node& nd = pool[cur[i]];
+                    if (nd.n_acts == 0) build_actions(nd, st, i);
+                    const int a = select_action(nd);
+                    c = nd.act[a];
+                    path[i][path_len[i]++] = Visit{cur[i], int8_t(a)};
+                    if (nd.child[a] < 0 && !expanded[i] && nd.n[a] > 0) {
+                        nd.child[a] = new_node();
+                        expanded[i] = true;
+                    }
+                    cur[i] = nd.child[a];
+                } else {
+                    c = rollout_cmd(st, i);
+                }
+                o[i / 3].cmd[i % 3] = c;
+            }
+            step(st, o[0], o[1]);
+            ++steps;
+            ++depth_done;
+            e_sum += evaluate(st);
+            if (st.done) e_sum += (SP_DEPTH - depth_done) * evaluate(st);
+        }
+        const int e = e_sum / SP_DEPTH;
+        const float v = float(e) / (float(SP_SQUASH) + float(e < 0 ? -e : e));
+        for (int i = 0; i < 6; ++i) {
+            const float vi = i < 3 ? v : -v;
+            for (int k = 0; k < path_len[i]; ++k) {
+                Node& nd = pool[path[i][k].node];
+                nd.visits += 1;
+                nd.total += vi;
+                nd.n[path[i][k].act] += 1;
+                nd.sum[path[i][k].act] += vi;
+            }
+        }
+        ++sims;
+    }
+
+    Orders out;
+    for (int type = 0; type < 3; ++type) {
+        const Node& nd = pool[root[tank_id(me, type)]];
+        int best = -1;
+        for (int a = 0; a < nd.n_acts; ++a)
+            if (best < 0 || nd.n[a] > nd.n[best] ||
+                (nd.n[a] == nd.n[best] && nd.n[a] > 0 && nd.sum[a] > nd.sum[best]))
+                best = a;
+        if (best >= 0) out.cmd[type] = nd.act[best];
+    }
+    for (int round = 0; round < 3; ++round) {
+        Orders o[2];
+        o[me] = out;
+        for (int type = 0; type < 3; ++type) {
+            const Node& nd = pool[root[tank_id(1 - me, type)]];
+            int best = -1;
+            for (int a = 0; a < nd.n_acts; ++a)
+                if (best < 0 || nd.n[a] > nd.n[best]) best = a;
+            if (best >= 0) o[1 - me].cmd[type] = nd.act[best];
+        }
+        State st = s;
+        EventLog log;
+        step(st, o[0], o[1], &log);
+        int culprit = -1;
+        for (const Event& e : log.list)
+            if ((e.type == EV_HIT || e.type == EV_HIT_SWAP) && e.a / 3 == me && e.b / 3 == me &&
+                is_fire(out.cmd[e.b % 3]))
+                culprit = e.b;
+        if (culprit < 0) break;
+        const Node& nd = pool[root[culprit]];
+        int best = -1;
+        for (int a = 0; a < nd.n_acts; ++a)
+            if (!is_fire(nd.act[a]) && (best < 0 || nd.n[a] > nd.n[best])) best = a;
+        out.cmd[culprit % 3] = best >= 0 ? nd.act[best] : STAY;
+    }
+    completed = true;
+    has_cached_pred = true;
+    cached_turn = s.turn;
+    cached_pred = out;
+    return out;
+}
+
+inline Orders decide(const State& s, int me) {
+    bool ok = false;
+    return decide_budgeted(s, me, 0.0, 0.0, ok);
+}
+
+}  // namespace m_sparring
+}  // namespace v2_opp_models
 
 #include <algorithm>
 #include <array>
@@ -375,6 +1135,20 @@ Orders decide(const State&s,int me){
 }  // namespace m_astra
 
 namespace m_soluf {
+inline double g_start_used = 0.0;
+inline double g_cap_ms = 35.0;
+inline double g_virt_budget = 50.0;
+inline bool g_aborted = false;
+inline double budget_left() {
+    const double real_left = tank::budget_left();
+    const double elapsed = tank::budget_used() - g_start_used;
+    if (elapsed >= g_cap_ms || real_left < 11.0) {
+        g_aborted = true;
+        return 0.0;
+    }
+    const double priv = g_virt_budget - elapsed;
+    return priv > 0.0 ? priv : 0.0;
+}
 // Coordinated tank bot: supply control, a committed fast flanker, and adaptive support.
 // Supply assignments account for opposing arrival times and chassis-specific contest risk.
 // Fire tanks discount incidental chases while retaining critical defensive interceptions.
@@ -740,8 +1514,8 @@ inline double budget_left() {
     const double real_left = tank::budget_left();
     const double elapsed = tank::budget_used() - g_start_used;
     // 未达上限且剩余预算充裕时返回 30.0，避免 gemini 在 18ms 附近因 budget_left()<=10 提前关掉 3-ply 而失配；
-    // 一旦到达 g_cap_ms 或实剩不足 14ms 则返回 0.0 立即收尾，确保 50ms 绝对安全。
-    if (elapsed >= g_cap_ms || real_left < 14.0) return 0.0;
+    // 一旦到达 g_cap_ms 或实剩不足 12ms 则返回 0.0 立即收尾，确保 50ms 绝对安全。
+    if (elapsed >= g_cap_ms || real_left < 12.0) return 0.0;
     return 30.0;
 }
 #include "tank.hpp"
@@ -2709,7 +3483,7 @@ Orders decide(const State& s, int me) {
 }  // namespace m_opus
 
 namespace m_baseline {
-// 官方 baseline bot 源码副本（上游 tank/workspace/baseline.cpp，MIT；仅用于对手预测）。
+// baseline.cpp —— 基准（正式比赛的 0 分线）。
 //
 // 规则型，思路常规，完全确定（不看时间，不用随机数）：
 //   分工：火力型主攻，走一条侧路；快速型有星星先抢星，然后走另一条侧路进攻；
@@ -3736,13 +4510,19 @@ struct PredInput {
     tank::Orders pred{};
     int strength_pm = 0;  // 0..1000（posterior * rolling_accuracy）
     int model_id = -1;
+    bool deterministic = false;  // 该预测模型是否为固定步数/确定性策略
 };
+
+#ifndef V2_SP_MODE_DEFAULT
+#define V2_SP_MODE_DEFAULT 3
+#endif
 
 struct OppPredictState {
     static constexpr int N_MODELS = 8;
     static constexpr int HIT_WIN = 8;
 
     int me = 0;
+    int sp_mode = V2_SP_MODE_DEFAULT;  // 0=关闭, 1=仅运行并丢弃, 2=强制 sparring, 3=在线
     bool initialized = false;
     bool has_prev = false;
     tank::State prev_state{};
@@ -3760,6 +4540,19 @@ struct OppPredictState {
     int hit_sum[N_MODELS] = {};
     int hit_pos[N_MODELS] = {};
 
+    // 独立的 Sparring 在线探测通道（不扰动前 8 个模型的后验归一化）
+    bool sp_disabled = false;
+    bool sp_locked = false;
+    bool sp_has_pred = false;
+    tank::Orders sp_last_pred{};
+    int sp_consec_hits = 0;
+    int sp_strong_hits = 0;
+    int sp_reprobe_left = 0;
+    int sp_hist[4] = {};
+    int sp_hist_cnt = 0;
+    int sp_hist_pos = 0;
+    int last_other_hits = 0;
+
     static void init_model(int k, const tank::State& s0, int opp_seat) {
         switch (k) {
             case 0: v2_opp_models::m_astra::init(s0, opp_seat); break;
@@ -3774,13 +4567,28 @@ struct OppPredictState {
         }
     }
 
-    tank::Orders run_model(int k, const tank::State& s, int opp_seat) const {
+    tank::Orders run_model(int k, const tank::State& s, int opp_seat, bool& out_complete) const {
+        out_complete = true;
         switch (k) {
             case 0: return v2_opp_models::m_astra::decide(s, opp_seat);
-            case 1: return v2_opp_models::m_soluf::decide(s, opp_seat);
+            case 1: {
+                const uint64_t rng_before = v2_opp_models::m_soluf::bot::rng;
+                v2_opp_models::m_soluf::g_start_used = tank::budget_used();
+                v2_opp_models::m_soluf::g_virt_budget = (s.turn == 0) ? 2000.0 : 50.0;
+                v2_opp_models::m_soluf::g_cap_ms = (s.turn == 0) ? 150.0 : ((post[1] >= 0.60) ? 35.0 : 28.0);
+                v2_opp_models::m_soluf::g_aborted = false;
+                const tank::Orders o = v2_opp_models::m_soluf::decide(s, opp_seat);
+                if (v2_opp_models::m_soluf::g_aborted) {
+                    // 提前中止若跳过了 rand01()，补齐 1 步防止与官方 SolUF 策略的 RNG 永久失步；并标为不完整不采用/不罚后验
+                    if (v2_opp_models::m_soluf::bot::rng == rng_before)
+                        (void)v2_opp_models::m_soluf::bot::random64();
+                    out_complete = false;
+                }
+                return o;
+            }
             case 2:
                 v2_opp_models::m_gemini::g_start_used = tank::budget_used();
-                v2_opp_models::m_gemini::g_cap_ms = (post[2] >= 0.60) ? 26.0 : 20.0;
+                v2_opp_models::m_gemini::g_cap_ms = (s.turn == 0) ? 100.0 : ((post[2] >= 0.60) ? 30.0 : 22.0);
                 return v2_opp_models::m_gemini::decide(s, opp_seat);
             case 3: return v2_opp_models::m_sol::decide(s, opp_seat);
             case 4: return v2_opp_models::m_opus::decide(s, opp_seat);
@@ -3869,7 +4677,69 @@ struct OppPredictState {
             for (int i = 0; i < HIT_WIN; ++i) hit_buf[k][i] = 0;
             init_model(k, s0, opp);
         }
+        sp_disabled = (sp_mode == 0);
+        sp_locked = false;
+        sp_has_pred = false;
+        sp_last_pred = tank::Orders{};
+        sp_consec_hits = 0;
+        sp_strong_hits = 0;
+        sp_reprobe_left = 0;
+        sp_hist_cnt = 0;
+        sp_hist_pos = 0;
+        for (int i = 0; i < 4; ++i) sp_hist[i] = 0;
+        last_other_hits = 0;
+        if (sp_mode != 0) {
+            v2_opp_models::m_sparring::init(s0, opp);
+        }
         normalize();
+    }
+
+    // 在 prev_state 上构造去重后的对手替代集合，计算产生同一观测 s 的比例 q = n_match / n_alt。
+    bool sp_is_strong_evidence(const tank::State& observed) const {
+        if (last_other_hits > 0) return false;
+        const int opp = 1 - me;
+        tank::Orders alts[16];
+        int n_alt = 0;
+        auto add_alt = [&](const tank::Orders& o) {
+            if (o == sp_last_pred || n_alt >= 16) return;
+            for (int i = 0; i < n_alt; ++i)
+                if (alts[i] == o) return;
+            alts[n_alt++] = o;
+        };
+        for (int k = 0; k < N_MODELS; ++k)
+            if (has_pred[k]) add_alt(last_pred[k]);
+        add_alt(tank::Orders{});
+        for (int t = 0; t < 3 && n_alt < 12; ++t) {
+            const int tid = opp * 3 + t;
+            if (!prev_state.tank[tid].alive) continue;
+            tank::Cmd cmds[tank::N_CMDS];
+            const int nc = tank::legal_commands(prev_state, tid, cmds);
+            int added = 0;
+            const int stride = std::max(1, nc / 4);
+            for (int idx = 0; idx < nc && added < 3 && n_alt < 12; idx += stride) {
+                if (cmds[idx] == sp_last_pred.cmd[t]) continue;
+                tank::Orders o = sp_last_pred;
+                o.cmd[t] = cmds[idx];
+                const int before = n_alt;
+                add_alt(o);
+                if (n_alt > before) ++added;
+            }
+        }
+        if (n_alt < 4) return false;
+        int n_match = 0;
+        for (int i = 0; i < n_alt; ++i) {
+            tank::State sim = prev_state;
+            tank::step_as(sim, me, prev_mine, alts[i]);
+            if (sim == observed) ++n_match;
+        }
+        return 4 * n_match <= n_alt;  // q <= 0.25
+    }
+
+    int sp_recent_misses() const {
+        int misses = 0;
+        for (int i = 0; i < sp_hist_cnt; ++i)
+            if (sp_hist[i] == 0) ++misses;
+        return misses;
     }
 
     void update_observation(const tank::State& s) {
@@ -3877,9 +4747,13 @@ struct OppPredictState {
         // 仅相邻回合校验
         if (s.turn != prev_state.turn + 1) {
             for (int k = 0; k < N_MODELS; ++k) has_pred[k] = false;
+            sp_has_pred = false;
+            sp_locked = false;
+            sp_disabled = true;
             return;
         }
         bool any_checked = false;
+        last_other_hits = 0;
         // 以 Unknown 为固定锚点（0.0），仅对本回合实际校验过的模型加对数似然比：
         //   命中：+log(0.90 / 0.18) = +1.6094；未命中：+log(0.05 / 0.18) = -1.2809。
         // 这样正在连续命中的主导模型绝不会被未运行的模型“反向衰减超过”，同时未命中会迅速回落。
@@ -3892,6 +4766,7 @@ struct OppPredictState {
             tank::State sim = prev_state;
             tank::step_as(sim, me, prev_mine, last_pred[k]);
             const int hit = (sim == s) ? 1 : 0;
+            if (hit) ++last_other_hits;
             if (hit_cnt[k] < HIT_WIN) {
                 ++hit_cnt[k];
             } else {
@@ -3906,6 +4781,39 @@ struct OppPredictState {
             logp_unk = 0.0;
             normalize();
         }
+
+        // Sparring 通道独立校验
+        if (sp_mode == 3 && !sp_disabled && sp_has_pred) {
+            tank::State sim = prev_state;
+            tank::step_as(sim, me, prev_mine, sp_last_pred);
+            const int hit = (sim == s) ? 1 : 0;
+            if (sp_hist_cnt < 4) ++sp_hist_cnt;
+            sp_hist[sp_hist_pos] = hit;
+            sp_hist_pos = (sp_hist_pos + 1) & 3;
+
+            if (hit) {
+                ++sp_consec_hits;
+                if (sp_is_strong_evidence(s)) ++sp_strong_hits;
+                if (!sp_locked && sp_consec_hits >= 3 && sp_strong_hits >= 2) {
+                    sp_locked = true;
+                    sp_reprobe_left = 0;
+                }
+            } else {
+                const bool was_locked = sp_locked;
+                sp_locked = false;
+                sp_consec_hits = 0;
+                sp_strong_hits = 0;
+                if (was_locked) {
+                    sp_reprobe_left = 2;
+                    if (sp_recent_misses() >= 2) sp_disabled = true;
+                } else {
+                    if (sp_reprobe_left > 0) --sp_reprobe_left;
+                    if (s.turn <= 4 || sp_reprobe_left <= 0 || sp_recent_misses() >= 2) {
+                        sp_disabled = true;
+                    }
+                }
+            }
+        }
     }
 
     // 在我方决策前调用：观测上一回合转移、按后验/预算运行必要模型、返回本回合利用信号。
@@ -3916,22 +4824,83 @@ struct OppPredictState {
         update_observation(s);
         const int opp = 1 - my_seat;
 
-        // 清空本回合预测标记
-        for (int k = 0; k < N_MODELS; ++k) has_pred[k] = false;
-
-        // Turn 0：跑其余 7 个较快的原型（跳过最慢的 Gemini，仅同步其位置历史），记录首回合预测。
-        if (s.turn == 0) {
-            for (int k = 0; k < N_MODELS; ++k) {
-                if (k == 2) {
-                    sync_skipped_model(2, s);
-                    continue;
-                }
-                if (tank::budget_left() < 200.0) break;
-                last_pred[k] = run_model(k, s, opp);
-                has_pred[k] = true;
+        // 可选调试模式：已知 Sparring 强制注入（禁用其他 8 个模型）
+        if (sp_mode == 2) {
+            bool ok = false;
+            const double cap = (s.turn == 0) ? 0.0 : 24.0;
+            const double min_left = (s.turn == 0) ? 200.0 : 22.0;
+            const tank::Orders sp_ord = v2_opp_models::m_sparring::decide_budgeted(s, opp, cap, min_left, ok);
+            if (ok) {
+                out.active = true;
+                out.pred = sp_ord;
+                out.strength_pm = 1000;
+                out.model_id = N_MODELS;
+                out.deterministic = true;
             }
             return out;
         }
+        // 可选调试模式：仅运行 Sparring 副本但丢弃输出（检查预算扰动）
+        if (sp_mode == 1) {
+            bool ok = false;
+            const double cap = (s.turn == 0) ? 0.0 : 22.0;
+            const double min_left = (s.turn == 0) ? 200.0 : 28.0;
+            (void)v2_opp_models::m_sparring::decide_budgeted(s, opp, cap, min_left, ok);
+        }
+
+        // 清空本回合预测标记
+        for (int k = 0; k < N_MODELS; ++k) has_pred[k] = false;
+        sp_has_pred = false;
+
+        // Turn 0（2000ms 预算）：运行全部 8 个原型（含 Gemini，首回合总耗时 ~65ms << 1500ms）+ Sparring 副本，
+        // 使 Turn 1 即可直接排除不匹配的 Gemini（节省 Turn 1 20ms）并让 Gemini 提前 1 回合锁定。
+        if (s.turn == 0) {
+            for (int k = 0; k < N_MODELS; ++k) {
+                if (tank::budget_left() < 200.0) {
+                    sync_skipped_model(k, s);
+                    continue;
+                }
+                bool complete = true;
+                last_pred[k] = run_model(k, s, opp, complete);
+                has_pred[k] = complete;
+            }
+            if (sp_mode == 3 && !sp_disabled && tank::budget_left() >= 200.0) {
+                bool ok = false;
+                const tank::Orders sp_ord = v2_opp_models::m_sparring::decide_budgeted(s, opp, 0.0, 200.0, ok);
+                if (ok) {
+                    sp_last_pred = sp_ord;
+                    sp_has_pred = true;
+                }
+            }
+            return out;
+        }
+
+        // 已锁定 Sparring：只运行该重模型，其余 8 个仅轻量同步；
+        // 锁定期单次上限 28ms / 实剩 18ms（兼顾较慢 CPU/VM 完整度与 40ms 常规回合上限，后续战术层仍有 10ms 硬守卫）。
+        if (sp_mode == 3 && !sp_disabled && sp_locked) {
+            for (int k = 0; k < N_MODELS; ++k) {
+                if (post[k] >= 0.02) sync_skipped_model(k, s);
+            }
+            if (tank::budget_left() >= 30.0) {
+                bool ok = false;
+                const tank::Orders sp_ord = v2_opp_models::m_sparring::decide_budgeted(s, opp, 28.0, 18.0, ok);
+                if (ok) {
+                    sp_last_pred = sp_ord;
+                    sp_has_pred = true;
+                    out.active = true;
+                    out.pred = sp_ord;
+                    out.strength_pm = 1000;
+                    out.model_id = N_MODELS;
+                    out.deterministic = true;
+                }
+            } else {
+                if (!v2_opp_models::m_sparring::advance_history(s, opp)) sp_disabled = true;
+            }
+            return out;
+        }
+
+        const bool sp_want_probe = (sp_mode == 3 && !sp_disabled &&
+                                    ((s.turn <= 4 && sp_consec_hits >= 1) || sp_reprobe_left > 0 ||
+                                     sp_consec_hits >= 1));
 
         // 找后验排序：并列时优先最便宜的模型，避免昂贵的 Gemini 在并列期抢占预算。
         int order[N_MODELS] = {0, 1, 2, 3, 4, 5, 6, 7};
@@ -3940,37 +4909,36 @@ struct OppPredictState {
             return model_cost_rank(a) < model_cost_rank(b);
         });
         const double top_p = post[order[0]];
-        // 若已知模型仍有希望（post_unk < 0.72 且 top_p >= 0.06）：
-        // - Turn 1 并列消歧期：一次最多跑 6 个较便宜的模型快速破平；
-        // - Turn 2..5 并列期：跑最多 3 个；
-        // - 锁定期：每回合仅跑 1 个主导模型（若主导模型刚失误一次，允许顺手校验第 2 名以防切错）。
         const bool tied = (top_p >= 0.06 && post_unk < 0.72 && post[order[1]] >= 0.50 * top_p);
         const int dom0 = order[0];
         const int last_slot = (hit_pos[dom0] + HIT_WIN - 1) % HIT_WIN;
         const bool dom_just_missed = (hit_cnt[dom0] >= 1 && hit_buf[dom0][last_slot] == 0);
         const int max_run = (tied && s.turn == 1) ? 6 : ((tied && s.turn <= 5) ? 3 : (dom_just_missed ? 2 : 1));
         int ran = 0;
+        bool ran_gemini = false;
         for (int idx = 0; idx < N_MODELS; ++idx) {
             const int k = order[idx];
             const bool eligible = (post_unk < 0.72 && post[k] >= 0.06 &&
                                    (post[k] >= 0.45 * top_p || (dom_just_missed && idx == 1)));
-            // 消歧期若已经跑了至少 1 个模型，不再在同一回合补跑昂贵的 Gemini(k==2) 或 Astra(k==0)
+            // 与昂贵探测互斥：若 Sparring 已有相容命中（sp_want_probe）且 Gemini 尚无命中校验，优先让 Sparring 完成探测
+            const bool defer_gemini = (k == 2 && sp_want_probe && hit_cnt[2] == 0);
             const bool allow_extra = (ran == 0) || (k != 2 && (k != 0 || tank::budget_left() > 36.0));
             const double min_budget = (k == 2) ? 32.0 : (ran == 0 ? 20.0 : 32.0);
-            if (ran < max_run && eligible && allow_extra && tank::budget_left() > min_budget) {
-                last_pred[k] = run_model(k, s, opp);
-                has_pred[k] = true;
+            if (!defer_gemini && ran < max_run && eligible && allow_extra && tank::budget_left() > min_budget) {
+                bool complete = true;
+                last_pred[k] = run_model(k, s, opp, complete);
+                has_pred[k] = complete;
+                if (k == 2) ran_gemini = true;
                 ++ran;
             } else if (post[k] >= 0.02) {
                 sync_skipped_model(k, s);
             }
         }
 
-        // 利用门控：至少 2 次精确命中校验 + 滚动命中率 >= 60% + 后验 >= 0.45（或并列期所有已跑模型预测完全一致且命中率达标）
+        // 利用门控：至少 2 次精确命中校验 + 滚动命中率 >= 60% + 后验 >= 0.45
         const int dom = order[0];
         if (has_pred[dom] && hit_cnt[dom] >= 2 && hit_sum[dom] * 10 >= hit_cnt[dom] * 6) {
             double eff_post = post[dom];
-            // 若多个高后验模型本回合预测动作完全一致，合并它们的后验置信度！
             for (int idx = 1; idx < N_MODELS; ++idx) {
                 const int k = order[idx];
                 if (has_pred[k] && last_pred[k] == last_pred[dom] &&
@@ -3985,6 +4953,23 @@ struct OppPredictState {
                 out.pred = last_pred[dom];
                 out.strength_pm = int(str * 1000.0 + 0.5);
                 out.model_id = dom;
+                out.deterministic = (dom != 1 && dom != 2);
+            }
+        }
+
+        // 未锁定期间的 Sparring 探测（不抢占已有可靠模型，与 Gemini 互斥；30ms 起步、28/18ms 中止保护）
+        if (sp_mode == 3 && !sp_disabled) {
+            if (sp_want_probe && !ran_gemini && !(out.active && out.strength_pm >= 600) &&
+                tank::budget_left() >= 30.0) {
+                bool ok = false;
+                const tank::Orders sp_ord = v2_opp_models::m_sparring::decide_budgeted(s, opp, 28.0, 18.0, ok);
+                if (ok) {
+                    sp_last_pred = sp_ord;
+                    sp_has_pred = true;
+                }
+            } else {
+                if (!v2_opp_models::m_sparring::advance_history(s, opp)) sp_disabled = true;
+                if (s.turn > 4 && sp_consec_hits == 0 && sp_reprobe_left == 0) sp_disabled = true;
             }
         }
         return out;
@@ -4013,8 +4998,11 @@ inline OppPredictState& opp_predict_state() {
 //   - 保留已完成行保护的安全 CPU 预算守卫（10ms 余量，0 超预算）与 48 轮精确 FP 求解；
 //   - 在线对手预测利用（TacticalPred）：预测列强制入浅/深矩阵 + 双起点 Best-Response 及单车变体注入 +
 //     锁定预测时聚焦 14×4 2-ply 反制深搜 + 校准刻度的 Delta_exploit 门控贝叶斯混合；
-//   - 基地同轴炮线友军挡线处理：被队友挡住射线的坦克不给 close 攻城加分并轻罚拥堵，
-//     促使后车主动绕翼；根层风险权重默认 0.15。
+//   - 基地同轴炮线友军挡线处理：被队友挡住射线的坦克不给 close 攻城加分并轻罚拥堵，促使后车主动绕翼；
+//     根层风险权重默认 0.15；
+//   - 确定性模型的锁定权重：strength_pm ≥ 950 时将预测列混合权重提高到 0.98；
+//   - B1 锁定联合枚举：确定性高置信度锁定时，在预算内枚举我方三车合法联合命令，
+//     补充全局前 6 + 攻/防/升级存活代表（最多新增 4 行，不替换原稳健最佳行）。
 
 
 #include <algorithm>
@@ -4027,10 +5015,18 @@ inline OppPredictState& opp_predict_state() {
 
 namespace v2 {
 
+#ifndef V2_T_B1_DEFAULT
+#define V2_T_B1_DEFAULT 1
+#endif
+#ifndef V2_T_DET_PRED_W_DEFAULT
+#define V2_T_DET_PRED_W_DEFAULT 980
+#endif
+
 struct TacticalPred {
     bool active = false;
     tank::Orders pred{};
     int strength_pm = 0;  // 0..1000
+    bool deterministic = false;
 };
 
 struct TacticalParams {
@@ -4042,6 +5038,8 @@ struct TacticalParams {
     int pred_w_pm = 880;      // V2_T_PRED_W：预测利用最大混合权重（千分比）
     int guard = 1;            // V2_T_GUARD：1=启用主动守家分工（FIRE 优先）；0=关
     int budget_guard_ms = 10; // V2_T_BUDGET_GUARD：保留 CPU 余量（毫秒；0=关）
+    int b1_enum = V2_T_B1_DEFAULT;              // 锁定联合枚举：确定性高置信度锁定时穷举我方三车联合命令
+    int det_pred_w_pm = V2_T_DET_PRED_W_DEFAULT; // 确定性锁定模型时的预测混合权重（0=沿用 pred_w_pm）
 };
 
 namespace tac_detail {
@@ -4346,7 +5344,7 @@ inline float evaluate_tac(EngineState& es, const tank::State& s) {
             if (close[i]) v += (ready[i] ? 0.53f : 0.07f) + 0.36f * rate;
         }
         if (ready[i]) v += 0.06f;
-// 出生点踩踏惩罚：踩敌方出生点被 telefrag，踩己方出生点延误队友复活
+        // 出生点踩踏惩罚：踩敌方出生点被 telefrag，踩己方出生点延误队友复活
         for (int j = 0; j < 6; ++j) {
             if (!s.tank[j].alive && s.spawn[j] == p) {
                 const float ri = float(tank::respawn_in(s, j));
@@ -4357,7 +5355,7 @@ inline float evaluate_tac(EngineState& es, const tank::State& s) {
         score += v * seat_sign(i);
     }
 
-// 直线清线坦克对峙威胁（装填中的敌车 4 倍脆弱 + 攻城车高优先级拦截）
+    // 直线清线坦克对峙威胁（装填中的敌车 4 倍脆弱 + 攻城车高优先级拦截）
     for (int i = 0; i < 3; ++i) {
         if (!s.tank[i].alive) continue;
         for (int j = 3; j < 6; ++j) {
@@ -4381,7 +5379,7 @@ inline float evaluate_tac(EngineState& es, const tank::State& s) {
         }
     }
 
-// 在飞子弹估值：对同一基地、同一预计到达回合按“基地每回合最多扣 1 血”去重
+    // 在飞子弹估值：对同一基地、同一预计到达回合按“基地每回合最多扣 1 血”去重
     float base_best[2][12] = {};
     float base_extra[2][12] = {};
     for (int k = 0; k < s.n_bullets; ++k) {
@@ -4660,7 +5658,7 @@ inline float follow_subgame(EngineState& es, const tank::State& s, int recur) {
 
 // 在给定矩阵（已 solve）上计算 Delta_exploit 门控贝叶斯混合后的我方最优行索引
 inline int pick_with_pred(const Matrix& m, int me, int pred_col, float risk,
-                          const TacticalPred* pred, int pred_w_pm, int& out_best_bay) {
+                          const TacticalPred* pred, int pred_w_pm, int det_pred_w_pm, int& out_best_bay) {
     const int n_me = m.c[me].n;
     const int best_rob = m.best[me];
     out_best_bay = best_rob;
@@ -4677,14 +5675,18 @@ inline int pick_with_pred(const Matrix& m, int me, int pred_col, float risk,
     }
     out_best_bay = best_bay;
     const float delta = vb[best_bay] - vb[best_rob];
-    // 评分刻度：1.0 = 1 基地血，0.15~0.35 已是关键一步先手/躲弹/击杀
+    const bool det_lock = (pred->deterministic && pred->strength_pm >= 950 && det_pred_w_pm > 0);
     float gate = 0.0f;
-    if (pred->strength_pm >= 900) {
+    int eff_w_pm = pred_w_pm;
+    if (det_lock) {
+        eff_w_pm = det_pred_w_pm;
+        if (delta > 0.0f) gate = 1.0f;
+    } else if (pred->strength_pm >= 900) {
         if (delta > 0.015f) gate = std::clamp((delta - 0.015f) / 0.14f, 0.55f, 1.0f);
     } else {
         if (delta > 0.03f) gate = std::clamp((delta - 0.03f) / 0.24f, 0.40f, 1.0f);
     }
-    const float lam = (float(pred->strength_pm) / 1000.0f) * (float(pred_w_pm) / 1000.0f) * gate;
+    const float lam = (float(pred->strength_pm) / 1000.0f) * (float(eff_w_pm) / 1000.0f) * gate;
     int sel = best_rob;
     float best_v = -1e9f;
     for (int i = 0; i < n_me; ++i) {
@@ -4695,6 +5697,119 @@ inline int pick_with_pred(const Matrix& m, int me, int pred_col, float risk,
         }
     }
     return sel;
+}
+
+// 锁定联合枚举：锁定高置信度预测列后，在预算内穷举我方三车合法联合命令并筛选全局前 6 + 专项代表加入候选池
+inline void b1_enumerate_joint(EngineState& es, const tank::State& s, int me, const tank::Orders& b_pred,
+                               int budget_guard_ms, Choices& own_pool) {
+    if (budget_guard_ms > 0 && tank::budget_left() < double(budget_guard_ms + 12)) return;
+    tank::Cmd cmds[3][tank::N_CMDS];
+    int nc[3] = {};
+    for (int t = 0; t < 3; ++t) nc[t] = tank::legal_commands(s, me * 3 + t, cmds[t]);
+    // 超过 1100 组合时仅对 FAST 两步按终点轻度去重，保留所有 1 步/开火/STAY/回晃
+    if (nc[0] * nc[1] * nc[2] > 1100 && s.tank[me * 3].alive) {
+        const int pos = s.tank[me * 3].pos;
+        tank::Cmd kept[tank::N_CMDS];
+        int nk = 0, ends[tank::N_CMDS], ne = 0;
+        for (int k = 0; k < nc[0]; ++k) {
+            const tank::Cmd c = cmds[0][k];
+            if (c < 9) {
+                kept[nk++] = c;
+            } else {
+                const int d1 = (c - 9) >> 2, d2 = (c - 9) & 3;
+                const int mid = pos + tank::DIR_DELTA[d1];
+                if (s.grid[mid] != tank::EMPTY) continue;
+                const int to = mid + tank::DIR_DELTA[d2];
+                if (to != pos) {
+                    if (s.grid[to] != tank::EMPTY) continue;
+                    bool dup = false;
+                    for (int q = 0; q < ne; ++q) dup |= (ends[q] == to);
+                    if (dup) continue;
+                    ends[ne++] = to;
+                }
+                kept[nk++] = c;
+            }
+        }
+        for (int k = 0; k < nk; ++k) cmds[0][k] = kept[k];
+        nc[0] = nk;
+    }
+
+    const float sgn = (me == 0) ? 1.0f : -1.0f;
+    static constexpr int TOPK = 6;
+    tank::Orders top_ord[TOPK];
+    float top_val[TOPK];
+    int n_top = 0;
+    bool has_def = false, has_off = false, has_upg = false;
+    tank::Orders def_ord{}, off_ord{}, upg_ord{};
+    float def_val = -1e9f, off_val = -1e9f, upg_val = -1e9f;
+
+    bool has_upgraded_ally = false;
+    for (int t = 0; t < 3; ++t)
+        if (s.tank[me * 3 + t].alive && s.tank[me * 3 + t].level > 0) has_upgraded_ally = true;
+
+    for (int i0 = 0; i0 < nc[0]; ++i0) {
+        if (budget_guard_ms > 0 && tank::budget_left() < double(budget_guard_ms + 8)) return;
+        for (int i1 = 0; i1 < nc[1]; ++i1) {
+            for (int i2 = 0; i2 < nc[2]; ++i2) {
+                tank::Orders a;
+                a.cmd[0] = cmds[0][i0];
+                a.cmd[1] = cmds[1][i1];
+                a.cmd[2] = cmds[2][i2];
+                tank::State next = s;
+                tank::step_as(next, me, a, b_pred);
+                float v = evaluate_tac(es, next) * sgn;
+                if (next.done && next.winner == me)
+                    v = 1000.0f + float(next.base_hp[me] - next.base_hp[1 - me]);
+                if (n_top < TOPK || v > top_val[n_top - 1]) {
+                    int p = std::min(n_top, TOPK - 1);
+                    if (n_top < TOPK) ++n_top;
+                    while (p > 0 && v > top_val[p - 1]) {
+                        top_val[p] = top_val[p - 1];
+                        top_ord[p] = top_ord[p - 1];
+                        --p;
+                    }
+                    top_val[p] = v;
+                    top_ord[p] = a;
+                }
+                if (next.base_hp[me] == s.base_hp[me] && v > def_val) {
+                    def_val = v; def_ord = a; has_def = true;
+                }
+                if (next.base_hp[1 - me] < s.base_hp[1 - me] && v > off_val) {
+                    off_val = v; off_ord = a; has_off = true;
+                }
+                if (has_upgraded_ally) {
+                    bool upg_ok = true;
+                    for (int t = 0; t < 3; ++t) {
+                        const int id = me * 3 + t;
+                        if (s.tank[id].alive && s.tank[id].level > 0 &&
+                            (!next.tank[id].alive || next.tank[id].hp < s.tank[id].hp)) {
+                            upg_ok = false;
+                            break;
+                        }
+                    }
+                    if (upg_ok && v > upg_val) {
+                        upg_val = v; upg_ord = a; has_upg = true;
+                    }
+                }
+            }
+        }
+    }
+
+    int added = 0;
+    auto try_add = [&](const tank::Orders& o, float w) {
+        if (added >= 4) return;
+        if (own_pool.find(o) >= 0) {
+            own_pool.insert(o, w);
+            return;
+        }
+        if (own_pool.n >= WIDTH) return;
+        own_pool.insert(o, w);
+        ++added;
+    };
+    for (int k = 0; k < n_top; ++k) try_add(top_ord[k], k == 0 ? 1.8f : 0.4f);
+    if (has_off) try_add(off_ord, 0.35f);
+    if (has_def) try_add(def_ord, 0.35f);
+    if (has_upg) try_add(upg_ord, 0.25f);
 }
 
 }  // namespace tac_detail
@@ -4710,6 +5825,8 @@ inline TacticalParams init_tactical_params() {
     p.pred_w_pm = env_int("V2_T_PRED_W", 880, 0, 1000);
     p.guard = env_int("V2_T_GUARD", 1, 0, 1);
     p.budget_guard_ms = env_int("V2_T_BUDGET_GUARD", 10, 0, 40);
+    p.b1_enum = env_int("V2_T_B1", V2_T_B1_DEFAULT, 0, 1);
+    p.det_pred_w_pm = env_int("V2_T_DET_PRED_W", V2_T_DET_PRED_W_DEFAULT, 0, 1000);
     return p;
 }
 
@@ -4777,6 +5894,10 @@ inline tank::Orders decide_tactical(const tank::State& s, int me, const Tactical
             if (idx1 >= 0) { tank::Orders tr = br1; tr.cmd[t] = cmds[idx1]; game.c[me].insert(tr, 0.25f); }
             if (idx2 >= 0) { tank::Orders tr = br1; tr.cmd[t] = cmds[idx2]; game.c[me].insert(tr, 0.10f); }
         }
+        // 锁定联合枚举：确定性高置信度锁定时，固定预测列穷举我方三车联合命令，补充双车同时协同反制
+        if (tp.b1_enum != 0 && pred->deterministic && pred->strength_pm >= 950) {
+            b1_enumerate_joint(es, s, me, pred->pred, tp.budget_guard_ms, game.c[me]);
+        }
     }
 
     for (int a = 0; a < game.c[0].n; ++a)
@@ -4785,16 +5906,13 @@ inline tank::Orders decide_tactical(const tank::State& s, int me, const Tactical
     game.solve(risk);
 
     int shallow_bay = game.best[me];
-    const int shallow_sel = pick_with_pred(game, me, pred_col, risk, pred, tp.pred_w_pm, shallow_bay);
+    const int shallow_sel = pick_with_pred(game, me, pred_col, risk, pred, tp.pred_w_pm, tp.det_pred_w_pm, shallow_bay);
 
     if (tp.width3 <= 0) return game.c[me].moves[shallow_sel];
     if (tp.budget_guard_ms > 0 && tank::budget_left() < double(tp.budget_guard_ms + 3))
         return game.c[me].moves[shallow_sel];
 
     // 2 层嵌套同时子博弈细化：
-    // - 锁定预测对手时：把 2-ply 算力聚焦到我方前 14 个强对策 × 对手前 4 列（含预测列），
-    //   既省 CPU 又大幅加深对已知走法的 2-ply 反制深度；
-    // - 未知对手时：保持干净的 7×7（避免垃圾列污染 worst）。
     int w_me = tp.width3;
     int w_op = tp.width3;
     int recur = tp.recur;
@@ -4862,7 +5980,7 @@ inline tank::Orders decide_tactical(const tank::State& s, int me, const Tactical
     int deep_pred_col = -1;
     if (use_pred) deep_pred_col = out.c[1 - me].find(pred->pred);
     int deep_bay = out.best[me];
-    const int deep_sel = pick_with_pred(out, me, deep_pred_col, risk, pred, tp.pred_w_pm, deep_bay);
+    const int deep_sel = pick_with_pred(out, me, deep_pred_col, risk, pred, tp.pred_w_pm, tp.det_pred_w_pm, deep_bay);
     return out.c[me].moves[deep_sel];
 }
 
@@ -4885,7 +6003,7 @@ struct Runtime {
     tank::Orders decide(const tank::State& s, int me) {
         if (opp_exploit) {
             const v2::PredInput pi = opp.prepare(s, me);
-            v2::TacticalPred tp_in{pi.active, pi.pred, pi.strength_pm};
+            v2::TacticalPred tp_in{pi.active, pi.pred, pi.strength_pm, pi.deterministic};
             const tank::Orders mine = v2::decide_tactical(s, me, tp, pi.active ? &tp_in : nullptr, true);
             opp.record_sent(s, mine);
             return mine;
