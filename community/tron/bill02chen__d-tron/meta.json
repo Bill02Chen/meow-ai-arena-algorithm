@@ -1,0 +1,11 @@
+{
+  "author": "Bill02Chen",
+  "github": "bill02chen",
+  "name": "D-Tron",
+  "description": "基于社区折线 cutline 改写的单文件光轮 bot：1v1 迭代加深 Race；多人局最近对手搜索、6 步贪心预测与 Voronoi + 块割树评估。",
+  "written_by": "human+ai",
+  "model": "DeepSeek V4.1 Flash",
+  "tool": "DeepSeek Harness",
+  "based_on": "community/tron/naihe0__cutline（MIT，Board/Race/Crowd/Territory/PathPlanner 骨架）",
+  "license": "MIT"
+}
