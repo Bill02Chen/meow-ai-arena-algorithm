@@ -1,0 +1,11 @@
+{
+  "author": "Bill02Chen",
+  "github": "bill02chen",
+  "name": "N-Tron",
+  "description": "基于社区折线 cutline 改写的单文件光轮 bot：1v1 迭代加深 Race；多人局二部闭包分量局部计算、双最近源精确预测、rival2 联合分支、对手非自杀过滤（保留其本回合抢格击杀我方的应手），以及边界/接触风险估值。",
+  "written_by": "human+ai",
+  "model": "DeepSeek V4.1 Flash + Gemini 4 Neon",
+  "tool": "DeepSeek Harness + Google Antigravity",
+  "based_on": "community/tron/naihe0__cutline（MIT，Board/Race/Crowd/Territory/PathPlanner 骨架）；本仓库既有 D-Tron（1v1 核心 Race / DuelField / Chambers / PathPlanner）",
+  "license": "MIT"
+}
